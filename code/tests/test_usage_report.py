@@ -24,3 +24,12 @@ def test_usage_report_per_call_and_totals(tmp_path, monkeypatch):
     assert "| Total tokens | 18,000 |" in md and "| Average tokens per request | 9,000" in md
     assert "| Estimated total cost | $0.0270" in md  # 15k in * $1/M + 3k out * $4/M
     assert md.count("| case_04 |") == 2 and "x:free" not in md
+
+
+def test_provider_inferred_for_old_lines(tmp_path):
+    log = tmp_path / "c.jsonl"
+    log.write_text(json.dumps({"at": "a", "model": "muse-ember-1.1", "status": "ok", "input_tokens": 1,
+                               "output_tokens": 1, "seconds": 1}) + "\n" +
+                   json.dumps({"at": "b", "model": "meta/muse-ember-1.1:free", "status": "ok", "input_tokens": 1,
+                               "output_tokens": 1, "seconds": 1}))
+    assert list(load(path=log).provider) == ["meta", "openrouter"]

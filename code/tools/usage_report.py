@@ -28,10 +28,13 @@ def load(run: str | None = None, since: str | None = None, path: Path = LOG) -> 
     df = pd.DataFrame(rows)
     if df.empty:
         return df
-    for c, v in (("run", None), ("provider", "openrouter"), ("case_id", None), ("kind", None), ("http_requests", 1),
+    for c, v in (("run", None), ("provider", None), ("case_id", None), ("kind", None), ("http_requests", 1),
                  ("reasoning_tokens", None)):
         if c not in df:
             df[c] = v
+    # older lines have no provider: OpenRouter model IDs end in ":free", everything else went to Meta
+    guess = df["model"].map(lambda m: "openrouter" if str(m).endswith(":free") or "/" in str(m) else "meta")
+    df["provider"] = df["provider"].fillna(guess)
     if run:
         df = df[df["run"] == run]
     if since:
