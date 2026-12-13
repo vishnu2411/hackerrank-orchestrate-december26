@@ -1,0 +1,82 @@
+{
+ "dev": [
+  {
+   "case_id": "case_01",
+   "pattern": "Completed A/B with a pending guardrail, plus a video opening recommendation"
+  },
+  {
+   "case_id": "case_02",
+   "pattern": "Ineligible audience decoy (city name alone gives the wrong scope)"
+  },
+  {
+   "case_id": "case_03",
+   "pattern": "Outcome maximisation with an integer defect tolerance under the limit"
+  },
+  {
+   "case_id": "case_11",
+   "pattern": "Reverse >= guardrail operator (floor instead of ceiling)"
+  },
+  {
+   "case_id": "case_12",
+   "pattern": "Net value per dollar and booking order"
+  },
+  {
+   "case_id": "case_13",
+   "pattern": "Zero allocation: nothing can be committed today"
+  },
+  {
+   "case_id": "case_32",
+   "pattern": "Confounded two-variable A/B test (credit the full ad, not one element)"
+  },
+  {
+   "case_id": "case_35",
+   "pattern": "Zero-cap operational limit, money left unallocated"
+  },
+  {
+   "case_id": "case_636",
+   "pattern": "Proposed test: per-arm cost against budget left after rollout"
+  }
+ ],
+ "holdout": [
+  "case_04",
+  "case_05",
+  "case_06",
+  "case_07",
+  "case_08",
+  "case_09",
+  "case_10",
+  "case_14",
+  "case_15",
+  "case_16",
+  "case_17",
+  "case_18",
+  "case_19",
+  "case_20",
+  "case_21",
+  "case_22",
+  "case_23",
+  "case_24",
+  "case_25",
+  "case_26",
+  "case_27",
+  "case_28",
+  "case_29",
+  "case_30",
+  "case_31",
+  "case_33",
+  "case_34",
+  "case_637"
+ ],
+ "holdout_sha256": "ea8f3f7946933dc8fb3f8e2784b4fdd03eb64ebb77dece66d93070b9e7967d07",
+ "summary": {
+  "dev_objectives": {
+   "cost_per_outcome": 7,
+   "max_confirmed_outcomes": 1,
+   "net_value": 1
+  },
+  "holdout_objectives": {
+   "cost_per_outcome": 27,
+   "net_value": 1
+  }
+ }
+}

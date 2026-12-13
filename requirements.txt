@@ -4,3 +4,4 @@ python-dotenv>=1.0
 faster-whisper>=1.0
 pandas>=2.0
 static-ffmpeg>=2.5  # provides ffmpeg and ffprobe if they are not already on PATH
+pytest>=8.0
