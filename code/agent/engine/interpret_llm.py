@@ -17,10 +17,11 @@ import re
 from pydantic import ValidationError
 
 from ..data import DataStore
-from ..llm.gateway import OpenRouterGateway, QuotaExhausted
+from ..llm.gateway import OpenRouterGateway, QuotaExhausted, RequestRejected
+from .contract import response_format
 from .schema import Interpretation
 
-PROMPT_VERSION = "interp-v1"
+PROMPT_VERSION = "interp-v2-strict"
 DEFAULT_MODELS = ["meta/muse-ember-1.1:free", "google/gemma-4-26b-a4b-it:free", "nvidia/nemotron-3.5-super-vl:free"]
 EXAMPLE_CASES = ["case_01", "case_35", "case_636"]
 HARD_GATES = ("ineligible", "no delivery history", "primary outcome not confirmed", "zero qualifying",
@@ -164,25 +165,39 @@ class LLMInterpreter:
                 "\n\nNow the case to rule on. Dossier:\n" + json.dumps(compact(d, defaults), ensure_ascii=False,
                                                                         separators=(",", ":")))
         messages = [{"role": "system", "content": SYSTEM + schema}, {"role": "user", "content": user}]
+        strict = response_format(Interpretation, "case_interpretation")
         for model in self.models:
-            for attempt in range(2):
+            mode = "json_schema"  # strict structured output first; json_object if the model refuses it
+            msgs = messages
+            for attempt in range(3):
+                kwargs = dict(temperature=0, max_tokens=int(os.getenv("AGENT_MAX_OUTPUT_TOKENS", "4000")))
+                if mode == "json_schema":
+                    kwargs.update(response_format=strict, extra_body={"provider": {"require_parameters": True}})
+                else:
+                    kwargs.update(response_format={"type": "json_object"})
                 try:
-                    resp = self.gateway.chat(model, messages, temperature=0, response_format={"type": "json_object"},
-                                             max_tokens=int(os.getenv("AGENT_MAX_OUTPUT_TOKENS", "4000")))
+                    resp = self.gateway.chat(model, msgs, **kwargs)
                 except QuotaExhausted:
                     raise
+                except RequestRejected as e:
+                    if mode == "json_schema" and e.status in (400, 404, 422):
+                        self.calls.append({"model": model, "ok": False, "mode": mode, "error": str(e)[:200]})
+                        mode = "json_object"
+                        continue
+                    self.calls.append({"model": model, "ok": False, "mode": mode, "error": str(e)[:200]})
+                    break
                 except Exception as e:
-                    self.calls.append({"model": model, "ok": False, "error": str(e)[:200]})
+                    self.calls.append({"model": model, "ok": False, "mode": mode, "error": str(e)[:200]})
                     break
                 text = resp.choices[0].message.content or "" if resp.choices else ""
                 try:
                     proposed = Interpretation.model_validate(_json(text))
                 except (ValueError, ValidationError) as e:
-                    self.calls.append({"model": model, "ok": False, "error": f"invalid: {str(e)[:200]}"})
-                    messages = messages + [{"role": "assistant", "content": text[:8000]},
-                                           {"role": "user", "content": f"Invalid: {str(e)[:800]}. Return only the corrected JSON."}]
+                    self.calls.append({"model": model, "ok": False, "mode": mode, "error": f"invalid: {str(e)[:200]}"})
+                    msgs = msgs + [{"role": "assistant", "content": text[:8000]},
+                                   {"role": "user", "content": f"Invalid: {str(e)[:800]}. Return only the corrected JSON."}]
                     continue
-                self.calls.append({"model": model, "ok": True})
+                self.calls.append({"model": model, "ok": True, "mode": mode})
                 self.last_model = model
                 return merge(d, defaults, proposed)
         self.last_model = None

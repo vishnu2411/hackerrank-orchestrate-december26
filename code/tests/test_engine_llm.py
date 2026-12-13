@@ -60,11 +60,58 @@ def test_model_can_exclude_and_adds_prose(ds, tmp_path):
 
 
 def test_invalid_output_repaired_then_fallback(ds, tmp_path):
-    # model 1: invalid twice -> model 2: rejected -> model 3: invalid twice -> rule defaults
-    li, mock = _interp(ds, tmp_path, ["nope", "still nope", (400, "bad", {}), "x", "y"])
+    # model 1: invalid x3 -> model 2: strict refused (400) then json_object refused -> model 3: invalid x3 -> rules
+    li, mock = _interp(ds, tmp_path, ["a", "b", "c", (400, "response_format not supported", {}), (400, "bad", {}),
+                                      "x", "y", "z"])
     plan = plan_case(ds, _req(ds, "case_01"), interpreter=li)
-    assert li.last_model is None and len(mock.chat_calls) == 5
+    assert li.last_model is None and len(mock.chat_calls) == 8
     assert plan["unallocated_budget_usd"] == 15
+
+
+def test_strict_json_schema_requested_then_json_object_fallback(ds, tmp_path):
+    li, mock = _interp(ds, tmp_path, [(400, "json_schema not supported by this provider", {}),
+                                      {"rationale": "Boston text passes."}])
+    plan = plan_case(ds, _req(ds, "case_01"), interpreter=li)
+    first, second = mock.chat_calls
+    rf = first["response_format"]
+    assert rf["type"] == "json_schema" and rf["json_schema"]["strict"] is True
+    assert first["provider"] == {"require_parameters": True}
+    schema = rf["json_schema"]["schema"]
+    assert schema["additionalProperties"] is False and set(schema["required"]) == set(schema["properties"])
+    assert second["response_format"] == {"type": "json_object"} and "provider" not in second
+    assert li.calls[-1] == {"model": DEFAULT_MODELS[0], "ok": True, "mode": "json_object"}
+    assert "Boston text passes." in plan["rationale"]
+
+
+def test_every_plan_meets_output_contract(ds):
+    from agent.engine.contract import validate_plan
+    for r in ds.requests[::25] + ds.sample_requests:
+        validate_plan(plan_case(ds, r))
+
+
+def test_sample_rows_meet_output_contract(ds):
+    from agent.engine.contract import validate_plan
+    for o in ds.sample_outputs.values():
+        row = {k: (json.loads(v) if k.endswith("_json") else v) for k, v in o.items()}
+        row["unallocated_budget_usd"] = float(row["unallocated_budget_usd"])
+        validate_plan(row)
+
+
+def test_contract_rejects_bad_rows(ds):
+    from pydantic import ValidationError
+
+    from agent.engine.contract import validate_plan
+    good = plan_case(ds, _req(ds, "case_01"))
+    good.pop("_trace")
+    for mutate in (lambda p: p["allocations_json"][0].pop("scope"),
+                   lambda p: p["decision_metrics_json"][0]["primary"].update(status="settled"),
+                   lambda p: p["comparisons_json"][0].update(status="analyzed", comparison_id=None),
+                   lambda p: p.update(rationale=""),
+                   lambda p: p["evidence_refs_json"][0].update(extra="x")):
+        bad = json.loads(json.dumps(good))
+        mutate(bad)
+        with pytest.raises(ValidationError):
+            validate_plan(bad)
 
 
 def test_proposed_test_feasibility_from_real_limit(ds, tmp_path):

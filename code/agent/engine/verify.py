@@ -1,12 +1,20 @@
 """Hard checks on a finished plan. A plan that fails is never cached as verified."""
 from __future__ import annotations
 
+from pydantic import ValidationError
+
+from .contract import validate_plan
+
 COLUMNS = ["case_id", "allocations_json", "unallocated_budget_usd", "decision_metrics_json",
            "creative_recommendations_json", "comparisons_json", "evidence_refs_json", "rationale"]
 
 
 def verify_plan(plan: dict, d: dict) -> list[str]:
     errs = []
+    try:
+        validate_plan(plan)
+    except ValidationError as e:
+        errs += [f"contract: {'.'.join(map(str, x['loc']))}: {x['msg']}" for x in e.errors()[:10]]
     req = d["request"]
     for c in COLUMNS:
         if c not in plan:
