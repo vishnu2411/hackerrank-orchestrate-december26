@@ -80,3 +80,34 @@ def test_missing_meta_key_fails_fast(monkeypatch):
     monkeypatch.delenv("MODEL_API_KEY", raising=False)
     with pytest.raises(RuntimeError, match="MODEL_API_KEY"):
         OpenRouterGateway(META_MODELS)
+
+
+def test_meta_does_not_sleep_between_calls(tmp_path, monkeypatch):
+    monkeypatch.setenv("LLM_PROVIDER", "meta")
+    monkeypatch.setenv("MODEL_API_KEY", "k")
+    monkeypatch.delenv("LLM_MIN_INTERVAL_S", raising=False)
+    mock = MockOpenRouter()
+    mock.script = [{"rationale": "a"}, {"rationale": "b"}, {"rationale": "c"}]
+    clock = FakeClock()
+    g = OpenRouterGateway(META_MODELS, base_url="https://api.meta.ai/v1", http=mock.client(), sleep=clock.sleep,
+                          clock=clock, state_path=tmp_path / "s.sqlite", usage_log=None)
+    for _ in range(3):
+        g.chat("muse-ember-1.1", [{"role": "user", "content": "x"}])
+    assert sum(clock.sleeps) == 0 and mock.key_calls == 0
+
+
+def test_cache_audit_purges_openrouter_rows(tmp_path):
+    import sqlite3
+
+    from agent.cache import DecisionCache
+    from tools.cache_audit import main as audit
+    db = tmp_path / "d.sqlite"
+    c = DecisionCache(db)
+    c.put("fp1", "case_36", "v", "meta/muse-ember-1.1:free|nvidia/nemotron-3.5-super-vl:free", {"x": 1}, True)
+    c.put("fp2", "case_36", "v", "muse-ember-1.1", {"x": 2}, True)
+    c.put("fp3", "case_59", "v", "none", {"x": 3}, True)
+    c.close()
+    assert audit(["--db", str(db)]) == 1
+    assert audit(["--db", str(db), "--purge"]) == 0
+    left = sqlite3.connect(db).execute("SELECT model FROM decisions ORDER BY model").fetchall()
+    assert left == [("muse-ember-1.1",), ("none",)]

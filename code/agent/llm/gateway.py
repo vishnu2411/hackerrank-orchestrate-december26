@@ -130,9 +130,15 @@ class OpenRouterGateway:
         self.client = OpenAI(api_key=self.api_key, base_url=self.base_url, max_retries=0, http_client=self.http,
                              timeout=self.timeout_s)
         self.sends = 0  # every request actually sent (each one counts against the daily quota)
-        self.min_interval = float(min_interval_s if min_interval_s is not None
-                                  else os.getenv("LLM_MIN_INTERVAL_S") or os.getenv("OPENROUTER_MIN_INTERVAL_S") or "3.1")
-        self.per_minute = per_minute
+        if self.provider == "meta":
+            # Meta: no client-side sleep between calls (429s are retried with backoff and Retry-After);
+            # LLM_MIN_INTERVAL_S / LLM_PER_MINUTE can still add pacing if a limit is ever hit.
+            self.min_interval = float(min_interval_s if min_interval_s is not None else os.getenv("LLM_MIN_INTERVAL_S") or 0)
+            self.per_minute = int(os.getenv("LLM_PER_MINUTE") or 10**9)
+        else:
+            self.min_interval = float(min_interval_s if min_interval_s is not None
+                                      else os.getenv("OPENROUTER_MIN_INTERVAL_S") or "3.1")
+            self.per_minute = per_minute
         self.reserve = int(reserve if reserve is not None else os.getenv("OPENROUTER_DAILY_RESERVE", "0"))
         self.max_attempts = int(max_attempts or os.getenv("OPENROUTER_MAX_ATTEMPTS", "5"))
         self._sleep, self._clock = sleep, clock

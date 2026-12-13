@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -27,7 +28,8 @@ def fingerprint(dossier: dict, prompt_version: str, model: str) -> str:
 
 
 class DecisionCache:
-    def __init__(self, path: Path = CACHE_PATH):
+    def __init__(self, path: Path | None = None):
+        path = Path(path or os.getenv("DECISION_CACHE_PATH") or CACHE_PATH)
         path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(path)
         self.conn.execute("""CREATE TABLE IF NOT EXISTS decisions (
