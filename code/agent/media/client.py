@@ -13,12 +13,12 @@ from __future__ import annotations
 import json
 import os
 import re
-import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from openai import OpenAI
 from pydantic import ValidationError
+
+from ..llm.gateway import OpenRouterGateway, QuotaExhausted, assert_free
 
 from .schema import CallUsage, MediaAnalysis
 
@@ -62,17 +62,15 @@ def _extract_json(text: str) -> dict:
 
 
 class VisionClient:
-    def __init__(self, chain: list[str] | None = None, cache_dir: Path | None = None):
-        key = os.getenv("OPENROUTER_API_KEY")
-        if not key:
-            raise RuntimeError("OPENROUTER_API_KEY is not set (see .env.example)")
-        self.base_url = os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")
-        self.client = OpenAI(api_key=key, base_url=self.base_url, max_retries=0,
-                             timeout=float(os.getenv("MEDIA_TIMEOUT_S", "180")))
+    def __init__(self, chain: list[str] | None = None, cache_dir: Path | None = None, gateway=None):
         env_chain = [m.strip() for m in os.getenv("MEDIA_MODELS", "").split(",") if m.strip()]
         self.chain = chain or env_chain or DEFAULT_CHAIN
+        assert_free(self.chain)  # fail before any network call
         self.cache_dir = cache_dir
+        self.gateway = gateway or OpenRouterGateway(self.chain)
+        self.client = self.gateway.client
         self.caps = {m: self._caps(m) for m in self.chain}
+        assert_free(self.chain, self._meta)  # and again against live pricing
 
     # -- capabilities ---------------------------------------------------
     def _models_meta(self) -> dict[str, dict]:
@@ -102,12 +100,12 @@ class VisionClient:
         return caps
 
     # -- calling --------------------------------------------------------
-    def analyze(self, build_messages, max_attempts: int = 3) -> tuple[MediaAnalysis, str, list[CallUsage], dict]:
+    def analyze(self, build_messages) -> tuple[MediaAnalysis, str, list[CallUsage], dict]:
         """``build_messages(caps)`` returns (messages, plan) for a model.
 
-        Tries each model in order; per model, retries rate limits with
-        backoff and gives one repair turn for invalid JSON. Returns the
-        validated analysis, the model used, all call records and the plan.
+        Tries each free model in order. The gateway handles quota, pacing and
+        transient retries; any other failure moves on to the next model, and
+        invalid JSON gets one repair turn. QuotaExhausted stops the run.
         """
         calls: list[CallUsage] = []
         for model in self.chain:
@@ -118,22 +116,17 @@ class VisionClient:
                 calls.append(CallUsage(model=model, ok=False, error=f"prepare: {e}"))
                 continue
             repaired = False
-            attempt = 0
-            while attempt < max_attempts:
-                attempt += 1
+            while True:
                 try:
-                    resp = self.client.chat.completions.create(
-                        model=model, messages=messages, temperature=0,
+                    resp = self.gateway.chat(
+                        model, messages, temperature=0,
                         max_tokens=int(os.getenv("MEDIA_MAX_OUTPUT_TOKENS", "8000")),
-                        response_format={"type": "json_object"},
-                    )
+                        response_format={"type": "json_object"})
+                except QuotaExhausted:
+                    raise
                 except Exception as e:
-                    status = getattr(e, "status_code", None)
-                    calls.append(CallUsage(model=model, ok=False, error=f"{status}: {str(e)[:200]}"))
-                    if status in (429, 500, 502, 503, 504) and attempt < max_attempts:
-                        time.sleep(min(60, 5 * 2 ** attempt))
-                        continue
-                    break  # 4xx like unsupported input: go to next model
+                    calls.append(CallUsage(model=model, ok=False, error=f"{type(e).__name__}: {str(e)[:200]}"))
+                    break
                 u = resp.usage
                 call = CallUsage(model=model, ok=False, input_tokens=getattr(u, "prompt_tokens", 0) or 0,
                                  output_tokens=getattr(u, "completion_tokens", 0) or 0)
@@ -148,7 +141,6 @@ class VisionClient:
                     if repaired:
                         break
                     repaired = True
-                    attempt -= 1  # the repair turn doesn't count against rate-limit retries
                     messages = messages + [
                         {"role": "assistant", "content": text[:20000]},
                         {"role": "user", "content": "That did not validate against the schema: "

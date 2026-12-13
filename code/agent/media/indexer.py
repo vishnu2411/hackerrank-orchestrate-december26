@@ -21,6 +21,7 @@ from pathlib import Path
 
 from ..data import DataStore, split_media_path
 from . import av
+from ..llm.gateway import QuotaExhausted
 from .schema import MediaAnalysis, MediaRecord
 
 CODE_DIR = Path(__file__).resolve().parents[2]
@@ -172,6 +173,10 @@ def build(only: list[str] | None = None, force: bool = False, dry_run: bool = Fa
             rec.input_mode, rec.frames_sampled = plan.get("input_mode"), plan.get("frames_sampled", 0)
             rec.transcript_source = plan.get("transcript_source")
             rec.status = "ok"
+        except QuotaExhausted as e:
+            print(f"stopping: {e}. Re-run after the daily reset (00:00 UTC); indexed files are kept.",
+                  file=sys.stderr)
+            break
         except Exception as e:
             rec.status, rec.error = "failed", str(e)[:1000]
             rec.calls = getattr(e, "calls", [])
