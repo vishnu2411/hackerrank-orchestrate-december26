@@ -169,7 +169,10 @@ def main(argv=None) -> int:
     run_csv = Path(a.run) if a.run else CODE / "eval" / "runs" / f"{a.split}_{mode}.csv"
     run_csv.parent.mkdir(parents=True, exist_ok=True)
     rc = 0
+    run_tag = f"{a.split}_{mode}_" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     if not a.score_only:
+        import os
+        os.environ["LLM_RUN_TAG"] = run_tag  # every model call of this run is tagged in llm_calls.jsonl
         import main as runner
         args = ["--split", a.split, "--out", str(run_csv), "--audit", str(run_csv.with_suffix(".audit.jsonl"))]
         rc = runner.main(args + (["--no-llm"] if a.no_llm else []) + (["--resume"] if a.resume else []))
@@ -182,6 +185,12 @@ def main(argv=None) -> int:
     rep.with_suffix(".json").write_text(json.dumps(s, indent=2))
     cases.to_csv(rep.with_name(rep.name + "_cases.csv"), index=False)
     metrics.to_csv(rep.with_name(rep.name + "_metrics.csv"), index=False)
+    if not a.score_only and not a.no_llm:
+        from tools.usage_report import load, render
+        usage = CODE / "evaluation" / f"test-llm-usage-{a.split}.md"
+        usage.parent.mkdir(parents=True, exist_ok=True)
+        usage.write_text(render(load(run=run_tag), f"Model usage: {a.split} validation run ({run_tag})"), encoding="utf-8")
+        s["usage_report"] = str(usage)
     print(json.dumps(s, indent=2))
     bad = cases[~(cases.exact_allocation & cases.verified)]
     if len(bad) and a.split == "dev":  # only development errors are shown in full

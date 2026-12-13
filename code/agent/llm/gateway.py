@@ -130,6 +130,7 @@ class OpenRouterGateway:
         self.client = OpenAI(api_key=self.api_key, base_url=self.base_url, max_retries=0, http_client=self.http,
                              timeout=self.timeout_s)
         self.sends = 0  # every request actually sent (each one counts against the daily quota)
+        self.context: dict = {}  # set by callers (case_id, kind); written to the usage log
         if self.provider == "meta":
             # Meta: no client-side sleep between calls (429s are retried with backoff and Retry-After);
             # LLM_MIN_INTERVAL_S / LLM_PER_MINUTE can still add pacing if a limit is ever hit.
@@ -258,7 +259,7 @@ class OpenRouterGateway:
             assert_free([model])
         self.check_quota()
         started = time.time()
-        status, usage = "ok", None
+        status, usage, sends0 = "ok", None, self.sends
         try:
             for attempt in Retrying(retry=retry_if_exception_type(TransientError), wait=self._wait,
                                     stop=stop_after_attempt(min(self.max_attempts, max_sends or self.max_attempts)),
@@ -271,14 +272,19 @@ class OpenRouterGateway:
             status = f"{type(e).__name__}: {str(e)[:200]}"
             raise
         finally:
-            self._log(model, status, usage, time.time() - started)
+            self._log(model, status, usage, time.time() - started, self.sends - sends0)
 
-    def _log(self, model, status, usage, seconds) -> None:
+    def _log(self, model, status, usage, seconds, sends=1) -> None:
         if not self.usage_log:
             return
         self.usage_log.parent.mkdir(parents=True, exist_ok=True)
-        rec = {"at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "model": model, "status": status,
+        details = getattr(usage, "completion_tokens_details", None)
+        rec = {"at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "run": os.getenv("LLM_RUN_TAG") or None,
+               "provider": self.provider, "model": model, "status": status, **self.context,
+               "http_requests": sends,
                "input_tokens": getattr(usage, "prompt_tokens", 0) or 0,
-               "output_tokens": getattr(usage, "completion_tokens", 0) or 0, "seconds": round(seconds, 2)}
+               "output_tokens": getattr(usage, "completion_tokens", 0) or 0,
+               "reasoning_tokens": getattr(details, "reasoning_tokens", None) if details else None,
+               "seconds": round(seconds, 2)}
         with open(self.usage_log, "a", encoding="utf-8") as f:
             f.write(json.dumps(rec) + "\n")

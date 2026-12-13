@@ -200,6 +200,7 @@ class LLMInterpreter:
         messages = [{"role": "system", "content": SYSTEM + schema}, {"role": "user", "content": user}]
         self._budget = self.max_requests  # shared by every model, retry and correction for this case
         self._thread = None
+        self.gateway.context = {"case_id": d["request"]["case_id"], "kind": "interpretation"}
         for model in self.models:
             mode = "json_schema"  # strict structured output first; json_object if the model refuses it
             msgs = messages
@@ -297,6 +298,7 @@ class LLMInterpreter:
                   "funded, cite only IDs that appear in the dossier, keep verdicts consistent with the numbers). "
                   "Return the complete corrected JSON object and nothing else.")
         msgs = t["messages"] + [{"role": "user", "content": note}]
+        self.gateway.context = {"case_id": d["request"]["case_id"], "kind": "correction"}
         kwargs = self._kwargs(t["mode"])
         try:
             resp = self._chat(t["model"], msgs, kwargs)
