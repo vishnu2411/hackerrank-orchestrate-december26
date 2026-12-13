@@ -16,7 +16,14 @@ from .schema import AudioCue, ProbeInfo
 def _need(tool: str) -> str:
     exe = shutil.which(tool)
     if not exe:
-        raise RuntimeError(f"{tool} not found on PATH; install FFmpeg")
+        try:  # pip package that downloads static ffmpeg/ffprobe builds on first use
+            import static_ffmpeg
+            static_ffmpeg.add_paths(weak=True)
+            exe = shutil.which(tool)
+        except ImportError:
+            pass
+    if not exe:
+        raise RuntimeError(f"{tool} not found; run `pip install static-ffmpeg` or install FFmpeg on PATH")
     return exe
 
 
