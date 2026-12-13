@@ -68,7 +68,7 @@ def parse_test_terms(reason: str, as_of: str) -> list[dict]:
     if slots:
         return slots
     # Single per-arm slot.
-    media = re.search(r"\$([\d.,]+) (?:of media )?(?:for each|per) arm", reason)
+    media = re.search(r"\$([\d.,]*\d)(?:[ -]of[ -]media)?[ -](?:for[ -]each|per)[ -]arm", reason)
     setup = re.search(r"setup (?:is |charge (?:is |of )?)?\$([\d.,]+)", reason)
     if re.search(r"no setup charge", reason, re.I):
         setup_v = 0

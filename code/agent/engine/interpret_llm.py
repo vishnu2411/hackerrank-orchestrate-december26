@@ -21,7 +21,7 @@ from ..llm.gateway import DeadlineExceeded, OpenRouterGateway, QuotaExhausted, R
 from .contract import response_format
 from .schema import Interpretation
 
-PROMPT_VERSION = "interp-v4-rationale"
+PROMPT_VERSION = "interp-v5-nofilter"
 # gemma-4 is left out: no free endpoint serves strict json_schema for it (404, then 429s).
 DEFAULT_MODELS = ["meta/muse-ember-1.1:free", "nvidia/nemotron-3.5-super-vl:free"]  # provider=openrouter
 META_MODELS = ["muse-ember-1.1"]  # provider=meta (Meta Model API); "muse-amber" returns 404
@@ -56,6 +56,11 @@ Rules:
   binding_limit_id = the ad_limits row that governs spend today (signed, current, effective by as_of).
   clearance: cleared / not_cleared when a limit requires something visible in the creative and the
   manifest shows it or not; unknown if no manifest; not_required otherwise.
+  How the question names the pick ("choose the pickup ad", "the booked ad", "the launch ad") names
+  the slot to fill, not a creative filter: never set include=false from such a phrase or from what
+  an ad's creative depicts. The objective already picks the winner among the eligible ads. Exclude
+  only for a limit row, a brief/question that rules out a market or ad by id or name, or a
+  clearance that a limit row explicitly requires.
 - A/B: varied lists every element that differs between arms (copy, CTA, media, framing, flavour...);
   confounded=true when more than one element changed. held_fixed lists what both arms shared.
 - Proposed tests: only when the request asks for one or more evidence would change the plan.

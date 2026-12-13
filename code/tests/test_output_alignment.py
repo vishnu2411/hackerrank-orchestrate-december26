@@ -15,3 +15,13 @@ def test_cap_sentences_keeps_whole_sentences():
 def test_media_of_media_per_arm_wording():
     terms = parse_test_terms("The test needs $25 of media for each arm.", "2026-01-01")
     assert any(t.get("media_per_arm_usd") == 25 for t in terms)
+
+
+def test_hyphenated_per_arm_minimum():
+    terms = parse_test_terms("calculate the shortfall against the $25-per-arm minimum.", "2026-01-01")
+    assert terms[0]["media_per_arm_usd"] == 25
+
+
+def test_prompt_forbids_pick_phrase_filter():
+    from agent.engine.interpret_llm import SYSTEM
+    assert "choose the pickup ad" in SYSTEM
