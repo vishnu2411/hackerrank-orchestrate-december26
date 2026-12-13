@@ -191,9 +191,13 @@ def plan_case(ds, request: dict, media=None, interpreter=None, dossier: dict | N
                  "held_fixed": t.held_fixed, "decision_rule": t.decision_rule}
         lim = limits.get(t.test_limit_id) if t.test_limit_id else None
         # slot terms: the named limit row, else the request itself ("$25 of media for each arm")
-        terms = lim["reason"] if lim is not None else req.get("question") or ""
-        priced = [x for x in parse_test_terms(terms, req["as_of"])
-                  if lim is not None or x.get("media_per_arm_usd") is not None or x.get("total_cost_usd") is not None]
+        def _has_price(x):
+            return x.get("media_per_arm_usd") is not None or x.get("total_cost_usd") is not None
+        priced = parse_test_terms(lim["reason"], req["as_of"]) if lim is not None else []
+        if not any(_has_price(x) for x in priced):
+            # the named row carries no price (or none was named): use the request's own terms
+            q = [x for x in parse_test_terms(req.get("question") or "", req["as_of"]) if _has_price(x)]
+            priced = q or priced
         if priced:
             slots = []
             for s in priced:

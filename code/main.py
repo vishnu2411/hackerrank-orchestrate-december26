@@ -4,6 +4,7 @@
     python code/main.py --no-llm        # rules only (no API calls)
     python code/main.py --resume        # keep rows already in output.csv, do the rest
     python code/main.py --cases case_36 case_37 --out /tmp/x.csv
+    python code/main.py --workers 4     # 4 cases in flight at once (separate processes)
     python code/main.py --split dev --out code/eval/runs/dev.csv   # labelled sample cases
 
 With the model on, there is no rule-based fallback: a case whose model plan
@@ -66,6 +67,7 @@ def main(argv=None) -> int:
     ap.add_argument("--audit", default=str(CODE / ".cache" / "audit_trace.jsonl"))
     ap.add_argument("--resume", action="store_true", help="keep rows already in --out and skip those cases")
     ap.add_argument("--max-corrections", type=int, default=MAX_CORRECTIONS)
+    ap.add_argument("--workers", type=int, default=1, help="cases in flight at once (model mode)")
     ap.add_argument("--split", choices=["dev", "holdout"], help="run labelled sample cases instead of the scored set")
     a = ap.parse_args(argv)
 
@@ -99,7 +101,38 @@ def main(argv=None) -> int:
     stats = {k: 0 for k in ("resumed", "cached", "model", "model_corrected", "rules", "rules_repaired",
                             "quarantined", "model_rejected", "no_model_answer", "corrections")}
     quota_hit = False
-    for i, r in enumerate(reqs, 1):
+
+    def record(cid, fp, plan, audit, use, used_model, calls):
+        """Book one finished case: stats, cache, audit line, CSV row (main process only)."""
+        if use and not used_model:
+            stats["no_model_answer"] += 1
+        if interp:
+            audit["llm_calls"] = calls
+        stats[audit["accepted"]] += 1
+        stats["model_rejected"] += bool(audit.get("model_rejected"))
+        stats["corrections"] += audit.get("corrections_used", 0)
+        for att in audit["attempts"]:
+            if not att["passed"] and (use or audit["accepted"] != "rules"):
+                print(f"[gate] {cid} {att['attempt']} rejected: {att['failures'][:3]}", file=sys.stderr)
+        if audit["accepted"] == "quarantined":
+            cache.quarantine(fp, cid, run_id, audit, {k: v for k, v in (plan or {}).items() if k != "_trace"})
+        elif not interp or used_model:
+            # only cache what the configured pipeline produced, and only once it verified
+            plan.pop("_trace", None)
+            cache.put(fp, cid, version, model, plan, verified=True)
+        finish(cid, fp, plan, audit)
+
+    def finish(cid, fp, plan, audit):
+        audit.update(run_id=run_id, fingerprint=fp, at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+        with open(audit_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(audit, ensure_ascii=False, default=str) + "\n")
+        if audit["accepted"] != "quarantined":
+            plan.pop("_trace", None)
+            append_row(out, plan)
+            cache.resolve(cid)
+
+    todo = []  # (request, fingerprint) pairs that need the pipeline
+    for r in reqs:
         cid = r["case_id"]
         if cid in done:
             stats["resumed"] += 1
@@ -109,44 +142,57 @@ def main(argv=None) -> int:
         plan = cache.get(fp)
         if plan is not None and not verify_plan(plan, d, index):  # cached plans are re-gated too
             stats["cached"] += 1
-            audit = {"case_id": cid, "accepted": "cached", "attempts": []}
+            finish(cid, fp, plan, {"case_id": cid, "accepted": "cached", "attempts": []})
         else:
+            todo.append((r, fp, d))
+
+    finished = 0
+    if a.workers > 1 and todo:
+        # N cases in flight at once; each worker process has its own data store and model client,
+        # and only this process writes the CSV, cache and audit trace.
+        from concurrent.futures import ProcessPoolExecutor, as_completed
+        from agent.parallel import init_worker, run_case
+        with ProcessPoolExecutor(max_workers=a.workers, initializer=init_worker,
+                                 initargs=(interp is not None,)) as ex:
+            futs = {ex.submit(run_case, r, a.max_corrections): (r, fp) for r, fp, _ in todo}
+            for fut in as_completed(futs):
+                r, fp = futs[fut]
+                res = fut.result()
+                if res.get("quota"):
+                    if not quota_hit:
+                        print(f"[quota] {res['quota']}; stopping: rerun with --resume when quota resets", file=sys.stderr)
+                        quota_hit = True
+                        for f in futs:
+                            f.cancel()
+                    continue
+                record(r["case_id"], fp, res["plan"], res["audit"], interp, res["used_model"], res["calls"])
+                finished += 1
+                if finished % 25 == 0:
+                    print(f"{finished}/{len(todo)} {stats}", file=sys.stderr, flush=True)
+    else:
+        for i, (r, fp, d) in enumerate(todo, 1):
             use = interp if (interp and not quota_hit) else None
             calls_before = len(interp.calls) if interp else 0
             try:
                 plan, audit = gated_plan(ds, r, media, interpreter=use, dossier=d, index=index,
                                          max_corrections=a.max_corrections, rules_fallback=use is None)
             except QuotaExhausted as e:
-                print(f"[quota] {e}; stopping. {len(reqs) - i + 1} case(s) left: rerun with --resume when quota resets",
+                print(f"[quota] {e}; stopping. {len(todo) - i + 1} case(s) left: rerun with --resume when quota resets",
                       file=sys.stderr)
                 quota_hit = True
                 break
             used_model = bool(use) and interp.last_model is not None
-            if use and not used_model:
-                stats["no_model_answer"] += 1
-            if interp:
-                audit["llm_calls"] = interp.calls[calls_before:]
-            stats[audit["accepted"]] += 1
-            stats["model_rejected"] += bool(audit.get("model_rejected"))
-            stats["corrections"] += audit.get("corrections_used", 0)
-            for att in audit["attempts"]:
-                if not att["passed"] and (use or audit["accepted"] != "rules"):
-                    print(f"[gate] {cid} {att['attempt']} rejected: {att['failures'][:3]}", file=sys.stderr)
-            if audit["accepted"] == "quarantined":
-                cache.quarantine(fp, cid, run_id, audit, {k: v for k, v in (plan or {}).items() if k != "_trace"})
-            elif not interp or used_model:
-                # only cache what the configured pipeline produced, and only once it verified
-                plan.pop("_trace", None)
-                cache.put(fp, cid, version, model, plan, verified=True)
-        audit.update(run_id=run_id, fingerprint=fp, at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
-        with open(audit_path, "a", encoding="utf-8") as f:
-            f.write(json.dumps(audit, ensure_ascii=False, default=str) + "\n")
-        if audit["accepted"] != "quarantined":
-            plan.pop("_trace", None)
-            append_row(out, plan)
-            cache.resolve(cid)
-        if i % 50 == 0:
-            print(f"{i}/{len(reqs)} {stats}", file=sys.stderr)
+            record(r["case_id"], fp, plan, audit, use, used_model, interp.calls[calls_before:] if interp else [])
+            if i % 50 == 0:
+                print(f"{i}/{len(todo)} {stats}", file=sys.stderr)
+
+    if out.exists() and out.stat().st_size:
+        # rows land in completion order; rewrite them in request order
+        order = {r["case_id"]: k for k, r in enumerate(pool)}
+        df = pd.read_csv(out, dtype=str, keep_default_na=False)
+        df = df.drop_duplicates("case_id", keep="last")
+        df.sort_values("case_id", key=lambda c: c.map(order)).to_csv(out, index=False, encoding="utf-8",
+                                                                        lineterminator="\n")
     written = len(pd.read_csv(out, usecols=["case_id"])) if out.exists() and out.stat().st_size else 0
     print(f"wrote {written}/{len(reqs)} rows to {out} {stats}", file=sys.stderr)
     if stats["quarantined"]:
