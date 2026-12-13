@@ -67,7 +67,7 @@ class VisionClient:
         self.chain = chain or env_chain or DEFAULT_CHAIN
         assert_free(self.chain)  # fail before any network call
         self.cache_dir = cache_dir
-        self.gateway = gateway or OpenRouterGateway(self.chain)
+        self.gateway = gateway or OpenRouterGateway(self.chain, provider=os.getenv("MEDIA_PROVIDER", "openrouter"))
         self.client = self.gateway.client
         self.caps = {m: self._caps(m) for m in self.chain}
         assert_free(self.chain, self._meta)  # and again against live pricing

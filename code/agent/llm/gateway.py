@@ -40,6 +40,15 @@ try:  # tenacity >= 9.1 renamed initial -> multiplier
 except TypeError:
     _BACKOFF = wait_exponential_jitter(initial=4, max=60)
 RETRYABLE = {408, 409, 425, 429, 500, 502, 503, 504, 520, 522, 524, 529}
+META_BASE_URL = "https://api.meta.ai/v1"
+
+
+def provider_name() -> str:
+    """LLM_PROVIDER: "meta" (Meta Model API, the default) or "openrouter" (free tier)."""
+    p = (os.getenv("LLM_PROVIDER") or "meta").strip().lower()
+    if p not in ("meta", "openrouter"):
+        raise ValueError(f"LLM_PROVIDER={p!r}: use 'meta' (Meta Model API) or 'openrouter'")
+    return p
 
 
 class PaidModelError(ValueError):
@@ -92,24 +101,37 @@ def _today() -> str:
 
 
 class OpenRouterGateway:
+    """Chat gateway. provider="openrouter": free-tier rules below. provider="meta": the Meta
+    Model API (OpenAI-compatible, https://api.meta.ai/v1, MODEL_API_KEY); pay-as-you-go, so
+    there is no free-tier guard or daily key quota, only an optional local LLM_DAILY_LIMIT;
+    402 (out of credit) stops the run like an exhausted quota."""
+
     def __init__(self, models: list[str], *, api_key: str | None = None, base_url: str | None = None,
+                 provider: str | None = None,
                  http: httpx.Client | None = None, models_meta: dict | None = None,
                  min_interval_s: float | None = None, per_minute: int = 20, reserve: int | None = None,
                  max_attempts: int | None = None, sleep=time.sleep, clock=time.monotonic,
                  state_path: Path = STATE_PATH, usage_log: Path | None = USAGE_LOG):
-        self.api_key = api_key or os.getenv("OPENROUTER_API_KEY")
-        if not self.api_key:
-            raise RuntimeError("OPENROUTER_API_KEY is not set (see .env.example)")
-        self.base_url = (base_url or os.getenv("OPENROUTER_BASE_URL") or "https://openrouter.ai/api/v1").rstrip("/")
-        assert_free(models, models_meta)
+        self.provider = (provider or provider_name())
+        if self.provider == "meta":
+            self.api_key = api_key or os.getenv("MODEL_API_KEY")
+            if not self.api_key:
+                raise RuntimeError("MODEL_API_KEY is not set (see .env.example)")
+            self.base_url = (base_url or os.getenv("META_BASE_URL") or META_BASE_URL).rstrip("/")
+        else:
+            self.api_key = api_key or os.getenv("OPENROUTER_API_KEY")
+            if not self.api_key:
+                raise RuntimeError("OPENROUTER_API_KEY is not set (see .env.example)")
+            self.base_url = (base_url or os.getenv("OPENROUTER_BASE_URL") or "https://openrouter.ai/api/v1").rstrip("/")
+            assert_free(models, models_meta)
         self.models = list(models)
         self.http = http or httpx.Client(timeout=30)
-        self.timeout_s = float(os.getenv("OPENROUTER_TIMEOUT_S", "180"))
+        self.timeout_s = float(os.getenv("LLM_TIMEOUT_S") or os.getenv("OPENROUTER_TIMEOUT_S") or "180")
         self.client = OpenAI(api_key=self.api_key, base_url=self.base_url, max_retries=0, http_client=self.http,
                              timeout=self.timeout_s)
         self.sends = 0  # every request actually sent (each one counts against the daily quota)
         self.min_interval = float(min_interval_s if min_interval_s is not None
-                                  else os.getenv("OPENROUTER_MIN_INTERVAL_S", "3.1"))
+                                  else os.getenv("LLM_MIN_INTERVAL_S") or os.getenv("OPENROUTER_MIN_INTERVAL_S") or "3.1")
         self.per_minute = per_minute
         self.reserve = int(reserve if reserve is not None else os.getenv("OPENROUTER_DAILY_RESERVE", "0"))
         self.max_attempts = int(max_attempts or os.getenv("OPENROUTER_MAX_ATTEMPTS", "5"))
@@ -134,6 +156,10 @@ class OpenRouterGateway:
         self._db.commit()
 
     def quota(self) -> QuotaStatus:
+        if self.provider == "meta":  # no quota endpoint: optional local daily cap
+            limit = int(os.getenv("LLM_DAILY_LIMIT") or 10**9)
+            used = self._local_used()
+            return QuotaStatus(used, limit, limit - used, None, "local")
         r = self.http.get(f"{self.base_url}/key", headers={"Authorization": f"Bearer {self.api_key}"})
         r.raise_for_status()
         data = r.json().get("data") or {}
@@ -185,6 +211,8 @@ class OpenRouterGateway:
             body = (e.response.text if e.response is not None else str(e))[:500]
             if status == 429 and ("per-day" in body or "per day" in body.lower() or "free-models-per-day" in body):
                 raise QuotaExhausted(f"daily free limit reached: {body}") from e
+            if status == 402 and self.provider == "meta":
+                raise QuotaExhausted(f"out of credit: {body}") from e
             if status in RETRYABLE:
                 ra = e.response.headers.get("retry-after") if e.response is not None else None
                 raise TransientError(f"{status}: {body}", status, float(ra) if ra and ra.replace('.', '', 1).isdigit() else None) from e
@@ -220,7 +248,7 @@ class OpenRouterGateway:
     def chat(self, model: str, messages: list, max_sends: int | None = None, **kwargs):
         """One chat completion on a free model, with quota check, pacing and retries.
         ``max_sends`` caps the requests this call may send, retries included."""
-        if model not in self.models:
+        if model not in self.models and self.provider != "meta":
             assert_free([model])
         self.check_quota()
         started = time.time()

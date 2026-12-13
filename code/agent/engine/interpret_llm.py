@@ -17,13 +17,14 @@ import re
 from pydantic import ValidationError
 
 from ..data import DataStore
-from ..llm.gateway import DeadlineExceeded, OpenRouterGateway, QuotaExhausted, RequestRejected
+from ..llm.gateway import DeadlineExceeded, OpenRouterGateway, QuotaExhausted, RequestRejected, provider_name
 from .contract import response_format
 from .schema import Interpretation
 
 PROMPT_VERSION = "interp-v3-delta"
 # gemma-4 is left out: no free endpoint serves strict json_schema for it (404, then 429s).
-DEFAULT_MODELS = ["meta/muse-ember-1.1:free", "nvidia/nemotron-3.5-super-vl:free"]
+DEFAULT_MODELS = ["meta/muse-ember-1.1:free", "nvidia/nemotron-3.5-super-vl:free"]  # provider=openrouter
+META_MODELS = ["muse-ember-1.1"]  # provider=meta (Meta Model API); "muse-amber" returns 404
 MAX_REQUESTS_PER_CASE = 3  # answered requests per case: first answer (any model) + correction turns
 EXAMPLE_CASES = ["case_01", "case_35", "case_636"]
 HARD_GATES = ("ineligible", "no delivery history", "primary outcome not confirmed", "zero qualifying",
@@ -156,8 +157,9 @@ def merge(d: dict, defaults: Interpretation, proposed: Interpretation) -> Interp
 class LLMInterpreter:
     def __init__(self, ds: DataStore, models: list[str] | None = None, gateway: OpenRouterGateway | None = None):
         env = [m.strip() for m in os.getenv("AGENT_MODELS", "").split(",") if m.strip()]
-        self.models = models or env or DEFAULT_MODELS
-        self.gateway = gateway or OpenRouterGateway(self.models)
+        self.provider = gateway.provider if gateway is not None else provider_name()
+        self.models = models or env or (META_MODELS if self.provider == "meta" else DEFAULT_MODELS)
+        self.gateway = gateway or OpenRouterGateway(self.models, provider=self.provider)
         self.examples = examples(ds)
         self.last_model: str | None = None
         self.calls: list[dict] = []
@@ -175,7 +177,6 @@ class LLMInterpreter:
                 "\n\nNow the case to rule on. Dossier:\n" + json.dumps(compact(d, defaults), ensure_ascii=False,
                                                                         separators=(",", ":")))
         messages = [{"role": "system", "content": SYSTEM + schema}, {"role": "user", "content": user}]
-        strict = response_format(Interpretation, "case_interpretation")
         self._budget = self.max_requests  # shared by every model, retry and correction for this case
         self._thread = None
         for model in self.models:
@@ -186,11 +187,7 @@ class LLMInterpreter:
                     self.calls.append({"model": model, "ok": False, "mode": mode, "error": "per-case request budget spent"})
                     self.last_model = None
                     return defaults
-                kwargs = dict(temperature=0, max_tokens=int(os.getenv("AGENT_MAX_OUTPUT_TOKENS", "12000")))
-                if mode == "json_schema":
-                    kwargs.update(response_format=strict, extra_body={"provider": {"require_parameters": True}})
-                else:
-                    kwargs.update(response_format={"type": "json_object"})
+                kwargs = self._kwargs(mode)
                 try:
                     resp = self._chat(model, msgs, kwargs)
                 except QuotaExhausted:
@@ -199,9 +196,9 @@ class LLMInterpreter:
                     self.calls.append({"model": model, "ok": False, "mode": mode, "error": str(e)[:200]})
                     break  # next model
                 except RequestRejected as e:
-                    if mode == "json_schema" and e.status in (400, 404, 422):
+                    if self._next_mode(mode) and e.status in (400, 404, 422):
                         self.calls.append({"model": model, "ok": False, "mode": mode, "error": str(e)[:200]})
-                        mode = "json_object"
+                        mode = self._next_mode(mode)
                         continue
                     self.calls.append({"model": model, "ok": False, "mode": mode, "error": str(e)[:200]})
                     break
@@ -231,6 +228,34 @@ class LLMInterpreter:
         self._thread = None
         return defaults  # every model failed: fall back to the rule defaults
 
+    def _kwargs(self, mode: str) -> dict:
+        """Request options per provider and output mode.
+        meta:       json_schema strict, then json_schema non-strict (Meta has no json_object type);
+                    max_completion_tokens; optional reasoning_effort (AGENT_REASONING_EFFORT).
+        openrouter: json_schema strict with provider.require_parameters, then json_object."""
+        tokens = int(os.getenv("AGENT_MAX_OUTPUT_TOKENS", "12000"))
+        temperature = float(os.getenv("AGENT_TEMPERATURE", "0"))
+        strict = response_format(Interpretation, "case_interpretation")
+        if self.provider == "meta":
+            kw = dict(temperature=temperature, max_completion_tokens=tokens)
+            if mode == "json_schema_loose":
+                strict = {"type": "json_schema", "json_schema": {**strict["json_schema"], "strict": False}}
+            kw["response_format"] = strict
+            if os.getenv("AGENT_REASONING_EFFORT"):
+                kw["reasoning_effort"] = os.getenv("AGENT_REASONING_EFFORT")
+            return kw
+        kw = dict(temperature=temperature, max_tokens=tokens)
+        if mode == "json_schema":
+            kw.update(response_format=strict, extra_body={"provider": {"require_parameters": True}})
+        else:
+            kw.update(response_format={"type": "json_object"})
+        return kw
+
+    def _next_mode(self, mode: str) -> str | None:
+        if self.provider == "meta":
+            return "json_schema_loose" if mode == "json_schema" else None
+        return "json_object" if mode == "json_schema" else None
+
     def _chat(self, model, msgs, kwargs):
         """Send through the gateway; each answered request is charged to the case budget."""
         # Only answered requests use the case budget: OpenRouter does not charge the daily free
@@ -254,12 +279,7 @@ class LLMInterpreter:
                   "funded, cite only IDs that appear in the dossier, keep verdicts consistent with the numbers). "
                   "Return the complete corrected JSON object and nothing else.")
         msgs = t["messages"] + [{"role": "user", "content": note}]
-        kwargs = dict(temperature=0, max_tokens=int(os.getenv("AGENT_MAX_OUTPUT_TOKENS", "12000")))
-        if t["mode"] == "json_schema":
-            kwargs.update(response_format=response_format(Interpretation, "case_interpretation"),
-                          extra_body={"provider": {"require_parameters": True}})
-        else:
-            kwargs.update(response_format={"type": "json_object"})
+        kwargs = self._kwargs(t["mode"])
         try:
             resp = self._chat(t["model"], msgs, kwargs)
         except QuotaExhausted:
