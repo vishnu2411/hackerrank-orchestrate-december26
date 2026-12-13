@@ -6,9 +6,12 @@ log.txt
 code.zip
 agent-trace.zip
 *.transcript.zip
+chat_transcript.zip
+submission-stage/
 # Runtime caches
 .cache/
 __pycache__/
 *.pyc
 .venv/
 code/eval/runs/
+code/evaluation/traces/

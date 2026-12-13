@@ -2,6 +2,7 @@
 
     python tools/usage_report.py --run holdout_llm_20261213T101500Z --out evaluation/test-llm-usage.md
     python tools/usage_report.py --since 2026-12-13T10:00:00+00:00 --out ...
+    python tools/usage_report.py --run full-500 --cases-from ../output.csv --out evaluation/usage_report.md
 
 Lists every call (case, kind, model, status, HTTP requests incl. retries, input /
 output / reasoning tokens, seconds) and the totals the problem statement asks for:
@@ -50,7 +51,7 @@ def _rate(name: str) -> float | None:
         return None
 
 
-def render(df: pd.DataFrame, title: str) -> str:
+def render(df: pd.DataFrame, title: str, requests: int | None = None) -> str:
     if df.empty:
         return f"# {title}\n\nNo model calls recorded for this run.\n"
     cin, cout = _rate("LLM_INPUT_COST_PER_MTOK"), _rate("LLM_OUTPUT_COST_PER_MTOK")
@@ -73,13 +74,16 @@ def render(df: pd.DataFrame, title: str) -> str:
              f"| Cases with calls | {df.case_id.nunique()} |",
              f"| Input tokens | {tin:,} |", f"| Output tokens | {tout:,} |",
              f"| Total tokens | {tin + tout:,} |",
-             f"| Average tokens per request | {(tin + tout) / calls:,.0f} (input {tin / calls:,.0f}, output {tout / calls:,.0f}) |",
+             f"| Requests in the run | {requests or calls} |",
+             f"| Average tokens per request | {(tin + tout) / (requests or calls):,.0f} (input {tin / (requests or calls):,.0f}, "
+             f"output {tout / (requests or calls):,.0f}) |",
+             f"| Average tokens per model call | {(tin + tout) / calls:,.0f} |",
              f"| Average seconds per call | {df.seconds.mean():.1f} |"]
     if df.reasoning_tokens.notna().any():
         lines.append(f"| Reasoning tokens (within output) | {int(df.reasoning_tokens.fillna(0).sum()):,} |")
     if have_cost:
         lines += [f"| Estimated total cost | ${df.cost_usd.sum():.4f} (input ${cin}/M, output ${cout}/M tokens) |",
-                  f"| Estimated cost per request | ${df.cost_usd.sum() / calls:.5f} |"]
+                  f"| Estimated cost per request | ${df.cost_usd.sum() / (requests or calls):.5f} |"]
     else:
         lines += ["| Estimated cost | not computed: set LLM_INPUT_COST_PER_MTOK and LLM_OUTPUT_COST_PER_MTOK |"]
     lines += ["", "## By model", "", "| Model | Calls | Answered | Input tokens | Output tokens |", "|---|---|---|---|---|"]
@@ -102,6 +106,8 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--run")
     ap.add_argument("--since")
+    ap.add_argument("--cases-from", help="CSV whose case_id column limits the report (e.g. ../output.csv)")
+    ap.add_argument("--requests", type=int, help="requests in the run (per-request averages); default = rows in --cases-from")
     ap.add_argument("--title", default="Model usage")
     ap.add_argument("--out", required=True)
     a = ap.parse_args(argv)
@@ -112,7 +118,15 @@ def main(argv=None) -> int:
         pass
     out = Path(a.out)
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(render(load(a.run, a.since), a.title), encoding="utf-8")
+    df = load(a.run, a.since)
+    keep = set()
+    if a.cases_from:
+        keep = set(pd.read_csv(a.cases_from, usecols=["case_id"], dtype=str).case_id)
+    if a.cases_from and not df.empty:
+        keep = set(pd.read_csv(a.cases_from, usecols=["case_id"], dtype=str).case_id)
+        df = df[df["case_id"].isin(keep)].reset_index(drop=True)
+    n = a.requests or (len(keep) if a.cases_from else None)
+    out.write_text(render(df, a.title, n), encoding="utf-8", newline="\n")
     print(f"wrote {out}")
     return 0
 
