@@ -38,7 +38,9 @@ def test_meta_request_shape(ds, tmp_path, monkeypatch):
     assert body["model"] == "muse-ember-1.1"
     assert body["response_format"]["type"] == "json_schema" and body["response_format"]["json_schema"]["strict"] is True
     assert body["max_completion_tokens"] == 12000 and "max_tokens" not in body
-    assert "provider" not in body  # no OpenRouter routing options
+    assert "provider" not in body and "models" not in body and "reasoning" not in body  # nothing OpenRouter-only
+    assert body["reasoning_effort"] == "high" and "temperature" not in body
+    assert body["response_format"]["json_schema"]["name"] == "case_decision"
     assert mock.key_calls == 0  # no OpenRouter key/quota endpoint
     assert li.last_model == "muse-ember-1.1"
 
@@ -57,11 +59,20 @@ def test_meta_out_of_credit_stops_the_run(ds, tmp_path, monkeypatch):
         plan_case(ds, _req(ds, "case_01"), interpreter=li)
 
 
-def test_meta_reasoning_effort_is_optional(ds, tmp_path, monkeypatch):
+def test_meta_reasoning_effort_override_and_none_refused(ds, tmp_path, monkeypatch):
     li, mock, _ = _meta(ds, tmp_path, [{"rationale": "ok"}], monkeypatch)
-    monkeypatch.setenv("AGENT_REASONING_EFFORT", "low")
+    monkeypatch.setenv("AGENT_REASONING_EFFORT", "max")
     plan_case(ds, _req(ds, "case_01"), interpreter=li)
-    assert mock.chat_calls[0]["reasoning_effort"] == "low"
+    assert mock.chat_calls[0]["reasoning_effort"] == "max"
+    monkeypatch.setenv("AGENT_REASONING_EFFORT", "none")
+    with pytest.raises(ValueError, match="none"):
+        li._kwargs("json_schema")
+
+
+def test_reply_parsed_with_model_validate_json():
+    from agent.engine.interpret_llm import parse_interpretation
+    assert parse_interpretation('{"rationale": "x"}').rationale == "x"
+    assert parse_interpretation('```json\n{"rationale": "y"}\n```').rationale == "y"
 
 
 def test_missing_meta_key_fails_fast(monkeypatch):

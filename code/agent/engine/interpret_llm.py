@@ -25,6 +25,17 @@ PROMPT_VERSION = "interp-v3-delta"
 # gemma-4 is left out: no free endpoint serves strict json_schema for it (404, then 429s).
 DEFAULT_MODELS = ["meta/muse-ember-1.1:free", "nvidia/nemotron-3.5-super-vl:free"]  # provider=openrouter
 META_MODELS = ["muse-ember-1.1"]  # provider=meta (Meta Model API); "muse-amber" returns 404
+SCHEMA_NAME = "case_decision"
+REASONING_EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")
+
+
+def reasoning_effort() -> str:
+    """Meta reasoning_effort: AGENT_REASONING_EFFORT or "high" (Meta's own default is "max")."""
+    e = (os.getenv("AGENT_REASONING_EFFORT") or "high").strip().lower()
+    if e not in REASONING_EFFORTS:
+        raise ValueError(f"AGENT_REASONING_EFFORT={e!r}: use one of {', '.join(REASONING_EFFORTS)}"
+                         " (Ember always reasons, so 'none' returns HTTP 400)")
+    return e
 MAX_REQUESTS_PER_CASE = 3  # answered requests per case: first answer (any model) + correction turns
 EXAMPLE_CASES = ["case_01", "case_35", "case_636"]
 HARD_GATES = ("ineligible", "no delivery history", "primary outcome not confirmed", "zero qualifying",
@@ -102,6 +113,16 @@ def examples(ds: DataStore) -> str:
                    f"  comparisons: {o['comparisons_json']}\n  creative: {o['creative_recommendations_json']}\n"
                    f"  rationale: {o['rationale']}")
     return "\n\n".join(out)
+
+
+def parse_interpretation(text: str) -> Interpretation:
+    """Schema-constrained replies are plain JSON: model_validate_json; else extract the object."""
+    try:
+        return Interpretation.model_validate_json(text)
+    except ValidationError as e:
+        if any(x["type"] != "json_invalid" for x in e.errors()):
+            raise
+    return Interpretation.model_validate(_json(text))
 
 
 def _json(text: str) -> dict:
@@ -212,7 +233,7 @@ class LLMInterpreter:
                                        "output_tokens": getattr(resp.usage, "completion_tokens", None)})
                     break
                 try:
-                    proposed = Interpretation.model_validate(_json(text))
+                    proposed = parse_interpretation(text)
                 except (ValueError, ValidationError) as e:
                     self.calls.append({"model": model, "ok": False, "mode": mode, "error": f"invalid: {str(e)[:200]}"})
                     msgs = msgs + [{"role": "assistant", "content": text[:8000]},
@@ -230,21 +251,18 @@ class LLMInterpreter:
 
     def _kwargs(self, mode: str) -> dict:
         """Request options per provider and output mode.
-        meta:       json_schema strict, then json_schema non-strict (Meta has no json_object type);
-                    max_completion_tokens; optional reasoning_effort (AGENT_REASONING_EFFORT).
+        meta:       top-level reasoning_effort (AGENT_REASONING_EFFORT, default "high"; Ember always
+                    reasons, so "none" is refused), temperature left at Meta's default, max_completion_tokens,
+                    response_format json_schema strict (non-strict only if a strict schema is refused).
+                    No extra_body: nothing OpenRouter-specific is sent.
         openrouter: json_schema strict with provider.require_parameters, then json_object."""
         tokens = int(os.getenv("AGENT_MAX_OUTPUT_TOKENS", "12000"))
-        temperature = float(os.getenv("AGENT_TEMPERATURE", "0"))
-        strict = response_format(Interpretation, "case_interpretation")
+        strict = response_format(Interpretation, SCHEMA_NAME)
         if self.provider == "meta":
-            kw = dict(temperature=temperature, max_completion_tokens=tokens)
             if mode == "json_schema_loose":
                 strict = {"type": "json_schema", "json_schema": {**strict["json_schema"], "strict": False}}
-            kw["response_format"] = strict
-            if os.getenv("AGENT_REASONING_EFFORT"):
-                kw["reasoning_effort"] = os.getenv("AGENT_REASONING_EFFORT")
-            return kw
-        kw = dict(temperature=temperature, max_tokens=tokens)
+            return dict(reasoning_effort=reasoning_effort(), max_completion_tokens=tokens, response_format=strict)
+        kw = dict(temperature=float(os.getenv("AGENT_TEMPERATURE", "0")), max_tokens=tokens)
         if mode == "json_schema":
             kw.update(response_format=strict, extra_body={"provider": {"require_parameters": True}})
         else:
@@ -294,7 +312,7 @@ class LLMInterpreter:
             return None
         t["messages"] = msgs + [{"role": "assistant", "content": text[:12000]}]
         try:
-            proposed = Interpretation.model_validate(_json(text))
+            proposed = parse_interpretation(text)
         except (ValueError, ValidationError) as e:
             self.calls.append({"model": t["model"], "ok": False, "mode": t["mode"], "kind": "correction",
                                "error": f"invalid: {str(e)[:200]}"})
