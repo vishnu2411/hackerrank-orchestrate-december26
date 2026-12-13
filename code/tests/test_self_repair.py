@@ -136,14 +136,27 @@ def test_truncated_answer_moves_to_next_model_without_repair_turn(ds, case01, tm
     assert li.calls[0]["error"] == "truncated at max_tokens"
 
 
-def test_per_case_budget_covers_models_retries_and_corrections(ds, case01, tmp_path):
+def test_per_case_budget_counts_answered_requests_only(ds, case01, tmp_path):
     r, d, idx = case01
-    # model 1: 503 then BAD (2 sends); one correction left (1 send); then the budget is spent
+    # 503 (retried, not charged) -> BAD (1) -> correction BAD (2) -> correction GOOD (3)
     li, mock = _interp(ds, tmp_path, [(503, "busy", {}), BAD, BAD, GOOD, GOOD])
     plan, audit = gated_plan(ds, r, interpreter=li, dossier=d, index=idx, rules_fallback=False)
-    assert len(mock.chat_calls) == 3
-    assert audit["accepted"] == "quarantined"
-    assert [a["attempt"] for a in audit["attempts"]] == ["model", "correction_1", "correction_2"]
+    assert len(mock.chat_calls) == 4
+    assert audit["accepted"] == "model_corrected" and audit["corrections_used"] == 2
+
+
+def test_budget_caps_answered_requests_at_three(ds, case01, tmp_path):
+    r, d, idx = case01
+    li, mock = _interp(ds, tmp_path, [BAD, BAD, BAD, GOOD])
+    plan, audit = gated_plan(ds, r, interpreter=li, dossier=d, index=idx, rules_fallback=False)
+    assert len(mock.chat_calls) == 3 and audit["accepted"] == "quarantined"
+
+
+def test_upstream_errors_on_first_model_do_not_skip_the_second(ds, case01, tmp_path):
+    r, d, idx = case01
+    li, mock = _interp(ds, tmp_path, [(504, "upstream 429", {})] * 5 + [GOOD])
+    plan, audit = gated_plan(ds, r, interpreter=li, dossier=d, index=idx, rules_fallback=False)
+    assert audit["accepted"] == "model" and li.last_model == DEFAULT_MODELS[1]
 
 
 def test_hard_deadline_on_a_hung_call(ds, tmp_path, monkeypatch):

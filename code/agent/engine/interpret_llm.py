@@ -24,7 +24,7 @@ from .schema import Interpretation
 PROMPT_VERSION = "interp-v3-delta"
 # gemma-4 is left out: no free endpoint serves strict json_schema for it (404, then 429s).
 DEFAULT_MODELS = ["meta/muse-ember-1.1:free", "nvidia/nemotron-3.5-super-vl:free"]
-MAX_REQUESTS_PER_CASE = 3  # first answer (any model) + correction turns, retries included
+MAX_REQUESTS_PER_CASE = 3  # answered requests per case: first answer (any model) + correction turns
 EXAMPLE_CASES = ["case_01", "case_35", "case_636"]
 HARD_GATES = ("ineligible", "no delivery history", "primary outcome not confirmed", "zero qualifying",
               "guardrail not met", "zero cap")
@@ -186,7 +186,7 @@ class LLMInterpreter:
                     self.calls.append({"model": model, "ok": False, "mode": mode, "error": "per-case request budget spent"})
                     self.last_model = None
                     return defaults
-                kwargs = dict(temperature=0, max_tokens=int(os.getenv("AGENT_MAX_OUTPUT_TOKENS", "8000")))
+                kwargs = dict(temperature=0, max_tokens=int(os.getenv("AGENT_MAX_OUTPUT_TOKENS", "12000")))
                 if mode == "json_schema":
                     kwargs.update(response_format=strict, extra_body={"provider": {"require_parameters": True}})
                 else:
@@ -221,7 +221,8 @@ class LLMInterpreter:
                     msgs = msgs + [{"role": "assistant", "content": text[:8000]},
                                    {"role": "user", "content": f"Invalid: {str(e)[:800]}. Return only the corrected JSON."}]
                     continue
-                self.calls.append({"model": model, "ok": True, "mode": mode})
+                self.calls.append({"model": model, "ok": True, "mode": mode,
+                                   "output_tokens": getattr(resp.usage, "completion_tokens", None), "reply": text[:20000]})
                 self.last_model = model
                 self._thread = {"case_id": d["request"]["case_id"], "model": model, "mode": mode,
                                 "messages": msgs + [{"role": "assistant", "content": text[:12000]}]}
@@ -231,12 +232,12 @@ class LLMInterpreter:
         return defaults  # every model failed: fall back to the rule defaults
 
     def _chat(self, model, msgs, kwargs):
-        """Send through the gateway, charging every request (retries too) to the case budget."""
-        before = self.gateway.sends
-        try:
-            return self.gateway.chat(model, msgs, max_sends=self._budget, **kwargs)
-        finally:
-            self._budget -= max(1, self.gateway.sends - before)
+        """Send through the gateway; each answered request is charged to the case budget."""
+        # Only answered requests use the case budget: OpenRouter does not charge the daily free
+        # quota for upstream 429/5xx failures, and the gateway already bounds those retries.
+        resp = self.gateway.chat(model, msgs, **kwargs)
+        self._budget -= 1
+        return resp
 
     def correct(self, d: dict, defaults: Interpretation, failures: list[str]) -> Interpretation | None:
         """One targeted correction turn on the same model and conversation: the exact broken
@@ -253,7 +254,7 @@ class LLMInterpreter:
                   "funded, cite only IDs that appear in the dossier, keep verdicts consistent with the numbers). "
                   "Return the complete corrected JSON object and nothing else.")
         msgs = t["messages"] + [{"role": "user", "content": note}]
-        kwargs = dict(temperature=0, max_tokens=int(os.getenv("AGENT_MAX_OUTPUT_TOKENS", "8000")))
+        kwargs = dict(temperature=0, max_tokens=int(os.getenv("AGENT_MAX_OUTPUT_TOKENS", "12000")))
         if t["mode"] == "json_schema":
             kwargs.update(response_format=response_format(Interpretation, "case_interpretation"),
                           extra_body={"provider": {"require_parameters": True}})
@@ -278,5 +279,6 @@ class LLMInterpreter:
             self.calls.append({"model": t["model"], "ok": False, "mode": t["mode"], "kind": "correction",
                                "error": f"invalid: {str(e)[:200]}"})
             return None
-        self.calls.append({"model": t["model"], "ok": True, "mode": t["mode"], "kind": "correction"})
+        self.calls.append({"model": t["model"], "ok": True, "mode": t["mode"], "kind": "correction",
+                           "output_tokens": getattr(resp.usage, "completion_tokens", None), "reply": text[:20000]})
         return merge(d, defaults, proposed)

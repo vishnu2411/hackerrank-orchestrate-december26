@@ -80,7 +80,9 @@ def test_strict_json_schema_requested_then_json_object_fallback(ds, tmp_path):
     schema = rf["json_schema"]["schema"]
     assert schema["additionalProperties"] is False and set(schema["required"]) == set(schema["properties"])
     assert second["response_format"] == {"type": "json_object"} and "provider" not in second
-    assert li.calls[-1] == {"model": DEFAULT_MODELS[0], "ok": True, "mode": "json_object"}
+    last = li.calls[-1]
+    assert (last["model"], last["ok"], last["mode"], last["output_tokens"]) == (DEFAULT_MODELS[0], True, "json_object", 50)
+    assert "Boston text passes." in last["reply"]
     assert "Boston text passes." in plan["rationale"]
 
 

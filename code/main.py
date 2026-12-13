@@ -97,7 +97,7 @@ def main(argv=None) -> int:
     index = IdIndex(ds)
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:6]
     stats = {k: 0 for k in ("resumed", "cached", "model", "model_corrected", "rules", "rules_repaired",
-                            "quarantined", "model_rejected", "fallback_rules", "corrections")}
+                            "quarantined", "model_rejected", "no_model_answer", "corrections")}
     quota_hit = False
     for i, r in enumerate(reqs, 1):
         cid = r["case_id"]
@@ -123,7 +123,7 @@ def main(argv=None) -> int:
                 break
             used_model = bool(use) and interp.last_model is not None
             if use and not used_model:
-                stats["fallback_rules"] += 1
+                stats["no_model_answer"] += 1
             if interp:
                 audit["llm_calls"] = interp.calls[calls_before:]
             stats[audit["accepted"]] += 1
