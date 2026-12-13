@@ -136,10 +136,11 @@ def plan_case(ds, request: dict, media=None, interpreter=None, dossier: dict | N
     sec = {"name": req["secondary_metric"], "unit": "percent", "operator": req["secondary_operator"],
            "limit": _num(req["secondary_limit_pct"])}
     dm = []
+    eligible = {(p["ad_id"], p["scope_id"]) for p in d["placements"] if p["is_eligible"]}
     for r in interp.placements:
         st = stats[(r.ad_id, r.scope_id)]
-        if not st["deliveries"]:
-            continue
+        if not st["deliveries"] or (r.ad_id, r.scope_id) not in eligible:
+            continue  # worked plans report metrics for eligible placements only
         val, status = primary_value(objective, st, req, unit_value(d, r.ad_id, r.scope_id, req) if objective == "net_value" else None)
         if "projected_outcomes" in st:
             # net value: projected booking contribution in USD; otherwise whole projected outcomes
@@ -189,9 +190,13 @@ def plan_case(ds, request: dict, media=None, interpreter=None, dossier: dict | N
         entry = {"status": "proposed", "comparison_id": None, "arms": t.arms, "varied": t.varied,
                  "held_fixed": t.held_fixed, "decision_rule": t.decision_rule}
         lim = limits.get(t.test_limit_id) if t.test_limit_id else None
-        if lim is not None:
+        # slot terms: the named limit row, else the request itself ("$25 of media for each arm")
+        terms = lim["reason"] if lim is not None else req.get("question") or ""
+        priced = [x for x in parse_test_terms(terms, req["as_of"])
+                  if lim is not None or x.get("media_per_arm_usd") is not None or x.get("total_cost_usd") is not None]
+        if priced:
             slots = []
-            for s in parse_test_terms(lim["reason"], req["as_of"]):
+            for s in priced:
                 f = test_feasibility(s, remaining, t.result_needed_by)
                 slots.append({**{k: v for k, v in s.items() if v is not None}, **f})
             ok = [s for s in slots if s["feasible"]]
@@ -223,10 +228,17 @@ def plan_case(ds, request: dict, media=None, interpreter=None, dossier: dict | N
         refs[0]["detail"] += ("; signed contribution " + ", ".join(f"${_num(c['value_usd'])} for {a}" for a, c in seen_ad.items())
                               + f" (effective {q_terms[0]['effective_on']})")
     funded = {(a["ad_id"], a["scope_id"]) for a in alloc["allocations"]}
+    by_delivery = {m["delivery_id"]: m for m in d["metrics"]}
     for r in interp.placements:
         st = stats[(r.ad_id, r.scope_id)]
-        if not st["deliveries"] or not (r.include or (r.ad_id, r.scope_id) in funded or r.binding_limit_id):
+        key = (r.ad_id, r.scope_id)
+        if not st["deliveries"] or not (r.include or key in funded or r.binding_limit_id or key in eligible):
             continue
+        # worked plans cite each eligible placement's deliveries and reports, funded or not
+        for did in st["deliveries"]:
+            m = by_delivery[did]
+            refs.append({"source_id": did, "detail": f"{r.ad_id} in {r.scope_id}: ${_num(m['spend_usd'])} spend"
+                         + (f", {m['outcomes']} qualifying outcomes" if m["outcomes"] is not None else f", outcomes {m['outcome_status']}")})
         for rid in st["outcome_report_ids"]:
             refs.append({"source_id": rid, "detail": f"{r.ad_id} in {r.scope_id}: qualifying outcome report"})
         for rid in st["secondary_report_ids"]:
@@ -245,6 +257,11 @@ def plan_case(ds, request: dict, media=None, interpreter=None, dossier: dict | N
     for c in comparisons:
         if c.get("comparison_id"):
             refs.append({"source_id": c["comparison_id"], "detail": "Completed comparison used in the plan"})
+    for c in interp.creative_recommendations:
+        if c.ad_variant_id:
+            refs.append({"source_id": c.ad_variant_id, "detail": f"Creative reviewed: {c.element}"})
+        if c.source_id:
+            refs.append({"source_id": c.source_id, "detail": f"Basis for the {c.element} recommendation"})
     for n in interp.evidence_notes:
         refs.append(n.model_dump())
     seen, uniq = set(), []
@@ -258,8 +275,8 @@ def plan_case(ds, request: dict, media=None, interpreter=None, dossier: dict | N
     else:
         parts = ["Hold the budget: no placement is eligible, confirmed and within the guardrail at the cutoff."]
     parts.append(f"${_num(alloc['unallocated_usd'])} stays unallocated.")
-    if interp.rationale:
-        parts.append(interp.rationale)
+    if interp.rationale and interp.rationale.strip():
+        parts = [_cap_sentences(interp.rationale.strip())]
 
     plan = {
         "case_id": req["case_id"],
@@ -275,3 +292,21 @@ def plan_case(ds, request: dict, media=None, interpreter=None, dossier: dict | N
     }
     plan["_trace"] = {"interpretation": interp.model_dump(), "allocation": alloc, "tolerances": tolerances}
     return plan
+
+
+RATIONALE_MAX_CHARS = 300
+
+
+def _cap_sentences(text: str, limit: int = RATIONALE_MAX_CHARS) -> str:
+    """Keep whole sentences up to `limit` characters (always at least the first sentence)."""
+    import re as _re
+    text = " ".join(text.split())
+    if len(text) <= limit:
+        return text
+    sents = _re.split(r"(?<=[.!?])\s+", text)
+    out = sents[0]
+    for s in sents[1:]:
+        if len(out) + 1 + len(s) > limit:
+            break
+        out += " " + s
+    return out

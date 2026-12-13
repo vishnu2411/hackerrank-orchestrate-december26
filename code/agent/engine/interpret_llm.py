@@ -21,7 +21,7 @@ from ..llm.gateway import DeadlineExceeded, OpenRouterGateway, QuotaExhausted, R
 from .contract import response_format
 from .schema import Interpretation
 
-PROMPT_VERSION = "interp-v3-delta"
+PROMPT_VERSION = "interp-v4-rationale"
 # gemma-4 is left out: no free endpoint serves strict json_schema for it (404, then 429s).
 DEFAULT_MODELS = ["meta/muse-ember-1.1:free", "nvidia/nemotron-3.5-super-vl:free"]  # provider=openrouter
 META_MODELS = ["muse-ember-1.1"]  # provider=meta (Meta Model API); "muse-amber" returns 404
@@ -66,7 +66,10 @@ Rules:
   the record in `source_id`.
 - guardrail_tolerance_for: delivery_ids whose maximum tolerable defects / minimum successes the
   question asks for.
-- rationale: 2-4 short sentences on why, in plain language, consistent with the dossier.
+- rationale: 2-3 short plain sentences, about 170 characters and never over 250. Lead with the
+  decision (which ad to use where, or hold), then the one deciding reason with its number (cost per
+  outcome, guardrail rate vs limit, a late or ineligible result). Ad ids and market names are fine;
+  no delivery, report or limit ids, no dollar breakdown of the allocation, no hedging.
 Keep the answer short (well under 1,500 tokens):
 - placements: list ONLY the placements whose default ruling you change; omit the rest (they keep
   their defaults). Use an empty list when every default ruling stands.

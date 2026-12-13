@@ -1,0 +1,17 @@
+"""Output alignment with the worked samples: eligible-only metrics, evidence coverage,
+question-priced tests, and short model rationales."""
+from agent.engine.plan import _cap_sentences
+from agent.engine.schedule import parse_test_terms
+
+
+def test_cap_sentences_keeps_whole_sentences():
+    text = "Use ad_16 in Seattle. " + "It costs $3.94 per order and passes. " * 20
+    out = _cap_sentences(text)
+    assert len(out) <= 300 and out.endswith(".")
+    assert out.startswith("Use ad_16 in Seattle.")
+    assert _cap_sentences("Short one.") == "Short one."
+
+
+def test_media_of_media_per_arm_wording():
+    terms = parse_test_terms("The test needs $25 of media for each arm.", "2026-01-01")
+    assert any(t.get("media_per_arm_usd") == 25 for t in terms)

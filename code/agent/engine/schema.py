@@ -60,4 +60,4 @@ class Interpretation(_B):
     creative_recommendations: list[CreativeRecommendation] = Field(default_factory=list)
     guardrail_tolerance_for: list[str] = Field(default_factory=list, description="delivery_ids whose tolerance the question asks about")
     evidence_notes: list[EvidenceNote] = Field(default_factory=list)
-    rationale: str = Field("", description="2-4 plain sentences; may cite numbers from the dossier only.")
+    rationale: str = Field("", description="2-3 plain sentences, ~170 chars (max 250): decision first, then the deciding number from the dossier.")
