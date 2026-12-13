@@ -25,3 +25,17 @@ def test_hyphenated_per_arm_minimum():
 def test_prompt_forbids_pick_phrase_filter():
     from agent.engine.interpret_llm import SYSTEM
     assert "choose the pickup ad" in SYSTEM
+
+
+def test_exclusion_without_basis_is_ignored():
+    from agent.engine.interpret_llm import merge
+    from agent.engine.schema import Interpretation, PlacementRuling
+    d = {"ad_limits": [], "comparisons": [], "metrics": [], "scopes": [], "outcome_reports": [],
+         "secondary_reports": [], "video_segments": [], "ads": [], "request": {"case_id": "c"}}
+    base = Interpretation(placements=[PlacementRuling(ad_id="a1", scope_id="s1", include=True),
+                                      PlacementRuling(ad_id="a2", scope_id="s1", include=True)])
+    prop = Interpretation(placements=[
+        PlacementRuling(ad_id="a1", scope_id="s1", include=False, reason="one more would breach"),
+        PlacementRuling(ad_id="a2", scope_id="s1", include=False, exclude_basis="excluded_by_request")])
+    got = {p.ad_id: p.include for p in merge(d, base, prop).placements}
+    assert got == {"a1": True, "a2": False}

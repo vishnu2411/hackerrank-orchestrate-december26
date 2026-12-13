@@ -43,7 +43,8 @@ def test_model_cannot_unlock_a_hard_gate(ds, tmp_path):
 
 def test_model_can_exclude_and_adds_prose(ds, tmp_path):
     li, _ = _interp(ds, tmp_path, [{"placements": [
-        {"ad_id": "ad_13", "scope_id": "scope_29", "include": False, "reason": "brief excludes Seattle"}],
+        {"ad_id": "ad_13", "scope_id": "scope_29", "include": False, "exclude_basis": "excluded_by_request",
+         "reason": "brief excludes Seattle"}],
         "creative_recommendations": [{"ad_variant_id": "ad_13", "element": "video opening",
                                       "proposed_change": "Open with the phone shot.", "reference": "00:03-00:04",
                                       "source_id": "video-segment_02"}],

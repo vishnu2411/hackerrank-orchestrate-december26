@@ -21,7 +21,7 @@ from ..llm.gateway import DeadlineExceeded, OpenRouterGateway, QuotaExhausted, R
 from .contract import response_format
 from .schema import Interpretation
 
-PROMPT_VERSION = "interp-v5-nofilter"
+PROMPT_VERSION = "interp-v6-basis"
 # gemma-4 is left out: no free endpoint serves strict json_schema for it (404, then 429s).
 DEFAULT_MODELS = ["meta/muse-ember-1.1:free", "nvidia/nemotron-3.5-super-vl:free"]  # provider=openrouter
 META_MODELS = ["muse-ember-1.1"]  # provider=meta (Meta Model API); "muse-amber" returns 404
@@ -60,7 +60,9 @@ Rules:
   the slot to fill, not a creative filter: never set include=false from such a phrase or from what
   an ad's creative depicts. The objective already picks the winner among the eligible ads. Exclude
   only for a limit row, a brief/question that rules out a market or ad by id or name, or a
-  clearance that a limit row explicitly requires.
+  clearance that a limit row explicitly requires, and say which in exclude_basis (an exclusion
+  without exclude_basis is ignored). A question asking whether a placement could absorb one more
+  defect or miss is answered with guardrail_tolerance_for, never by excluding the placement.
 - A/B: varied lists every element that differs between arms (copy, CTA, media, framing, flavour...);
   confounded=true when more than one element changed. held_fixed lists what both arms shared.
 - Proposed tests: only when the request asks for one or more evidence would change the plan.
@@ -150,6 +152,11 @@ def merge(d: dict, defaults: Interpretation, proposed: Interpretation) -> Interp
             continue
         if p.binding_limit_id and lim_pairs.get(p.binding_limit_id) != (p.ad_id, p.scope_id):
             p.binding_limit_id = base.binding_limit_id
+        if base.include and not p.include and p.exclude_basis is None:
+            # an exclusion with no named basis (limit row, request names it out, failed clearance) is ignored:
+            # risk checks such as "one more defect would breach" belong in the report, not in the allocation
+            p.include = True
+            p.reason = (p.reason + "; " if p.reason else "") + "model exclusion ignored: no basis given"
         hard = (not base.include) and any(g in base.reason for g in HARD_GATES)
         if hard:
             p.include = False

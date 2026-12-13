@@ -17,6 +17,9 @@ class PlacementRuling(_B):
     include: bool = Field(description="May this ad get money in this scope today?")
     binding_limit_id: Optional[str] = Field(None, description="The ad_limits row that governs spend now; null if none applies.")
     clearance: Literal["cleared", "not_cleared", "not_required", "unknown"] = "not_required"
+    exclude_basis: Optional[Literal["limit_row", "excluded_by_request", "clearance_failed"]] = Field(
+        None, description="Required when include=false on a placement the defaults include: a limit row forbids "
+                          "spend, the brief/question rules out this market or ad by name, or a required clearance fails.")
     reason: str = ""
 
 
