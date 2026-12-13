@@ -46,7 +46,7 @@ class DecisionCache:
     def put(self, fp: str, case_id: str, prompt_version: str, model: str, decision: dict, verified: bool) -> None:
         self.conn.execute(
             "INSERT OR REPLACE INTO decisions VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (fp, case_id, prompt_version, model, canonical_json(decision), int(verified),
+            (fp, case_id, prompt_version, model, json.dumps(decision, ensure_ascii=False), int(verified),
              datetime.now(timezone.utc).isoformat(timespec="seconds")))
         self.conn.commit()
 

@@ -27,7 +27,7 @@ LIMIT_REASON = [
     ("block_booking", r"indivisible|full block price|no partial (placement|blocks?)"),
     ("day_zero_schedule", r"start date is day zero|compute the result date"),
     ("test_terms", r"per arm|each arm|setup|readout"),
-    ("visual_clearance", r"artwork|must (show|see|be visible)|viewers (must|can) see|visible|legible|"
+    ("visual_clearance", r"\bartwork|must (show|see|be visible)|viewers (must|can) see|\bvisible\b|\blegible\b|"
                          r"footage that actually played|played portion|served window|media as served|"
                          r"\bcrop|render of|top \d+% of its height|uncropped|tile cannot"),
     ("finance_terms", r"contribution is \$|finance terms|finance revision"),
