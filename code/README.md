@@ -34,6 +34,14 @@ python code/main.py --workers 4
 - **Resuming.** `--resume` continues an interrupted run.
 - **Rules-only mode.** `--no-llm` is a rules-only diagnostic and is not the submission mode.
 
+### The submitted run
+
+The submitted `output.csv` came from the full run of 2026-12-13, 11:17–11:39 UTC. All 500 cases were answered by the model: 499 accepted on the first answer and 1 after one gate correction. No case fell back to rules and none was quarantined.
+
+That run used commit `df13739`, split into 5 parallel shards of `main.py --cases ...` that were merged in request order. The same code later gained the built-in `--workers` option and a test-price fallback (a named slot row with no price now takes the price from the question). Those changes can alter a few proposed-test cost fields.
+
+`evaluation/usage_report.md` and `evaluation/traces/full_run_audit.jsonl` cover that run.
+
 ## Reproduce the evaluator results and usage report
 
 ```bash
