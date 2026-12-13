@@ -51,10 +51,19 @@ class MockOpenRouter:
             if isinstance(item, tuple):
                 status, err, headers = item
                 return httpx.Response(status, json={"error": {"message": err, "code": status}}, headers=headers)
+            finish = "stop"
+            if isinstance(item, dict) and "__finish__" in item:
+                item = dict(item)
+                finish = item.pop("__finish__")
+                item = item.pop("__content__", item)
+            if isinstance(item, dict) and "__sleep__" in item:
+                import time
+                time.sleep(item["__sleep__"])
+                item = {}
             content = item if isinstance(item, str) else json.dumps(item)
             return httpx.Response(200, json={
                 "id": "gen-1", "object": "chat.completion", "created": 0, "model": body["model"],
-                "choices": [{"index": 0, "finish_reason": "stop",
+                "choices": [{"index": 0, "finish_reason": finish,
                              "message": {"role": "assistant", "content": content}}],
                 "usage": {"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150}})
         return httpx.Response(404)

@@ -56,6 +56,11 @@ class TransientError(RuntimeError):
         self.status, self.retry_after = status, retry_after
 
 
+class DeadlineExceeded(RuntimeError):
+    """The call ran past OPENROUTER_TIMEOUT_S of wall-clock time. Not retried: the request
+    already counted against the daily quota, and the caller moves on."""
+
+
 class RequestRejected(RuntimeError):
     """Permanent failure for this model (bad input, unsupported content, 402...)."""
     def __init__(self, msg: str, status: int | None = None):
@@ -99,8 +104,10 @@ class OpenRouterGateway:
         assert_free(models, models_meta)
         self.models = list(models)
         self.http = http or httpx.Client(timeout=30)
+        self.timeout_s = float(os.getenv("OPENROUTER_TIMEOUT_S", "180"))
         self.client = OpenAI(api_key=self.api_key, base_url=self.base_url, max_retries=0, http_client=self.http,
-                             timeout=float(os.getenv("OPENROUTER_TIMEOUT_S", "180")))
+                             timeout=self.timeout_s)
+        self.sends = 0  # every request actually sent (each one counts against the daily quota)
         self.min_interval = float(min_interval_s if min_interval_s is not None
                                   else os.getenv("OPENROUTER_MIN_INTERVAL_S", "3.1"))
         self.per_minute = per_minute
@@ -168,8 +175,9 @@ class OpenRouterGateway:
     def _send(self, model: str, messages: list, kwargs: dict):
         self._pace()
         self._count_request()
+        self.sends += 1
         try:
-            return self.client.chat.completions.create(model=model, messages=messages, **kwargs)
+            return self._with_deadline(lambda: self.client.chat.completions.create(model=model, messages=messages, **kwargs))
         except (APIConnectionError, APITimeoutError) as e:
             raise TransientError(f"network: {e}") from e
         except APIStatusError as e:
@@ -182,14 +190,36 @@ class OpenRouterGateway:
                 raise TransientError(f"{status}: {body}", status, float(ra) if ra and ra.replace('.', '', 1).isdigit() else None) from e
             raise RequestRejected(f"{status}: {body}", status) from e
 
+    def _with_deadline(self, fn):
+        """Run ``fn`` with a hard wall-clock limit. httpx read timeouts reset on every byte, and
+        OpenRouter streams keep-alive comments while a slow free model works, so a call can
+        otherwise hang far past the timeout. The worker is a daemon thread and is abandoned."""
+        box: dict = {}
+
+        def run():
+            try:
+                box["result"] = fn()
+            except BaseException as e:  # noqa: BLE001 - re-raised in the caller's thread
+                box["error"] = e
+
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        t.join(self.timeout_s)
+        if t.is_alive():
+            raise DeadlineExceeded(f"no answer within {self.timeout_s:.0f} s")
+        if "error" in box:
+            raise box["error"]
+        return box["result"]
+
     def _wait(self, retry_state) -> float:
         base = _BACKOFF(retry_state)
         exc = retry_state.outcome.exception() if retry_state.outcome else None
         ra = getattr(exc, "retry_after", None)
         return max(base, ra or 0)
 
-    def chat(self, model: str, messages: list, **kwargs):
-        """One chat completion on a free model, with quota check, pacing and retries."""
+    def chat(self, model: str, messages: list, max_sends: int | None = None, **kwargs):
+        """One chat completion on a free model, with quota check, pacing and retries.
+        ``max_sends`` caps the requests this call may send, retries included."""
         if model not in self.models:
             assert_free([model])
         self.check_quota()
@@ -197,7 +227,8 @@ class OpenRouterGateway:
         status, usage = "ok", None
         try:
             for attempt in Retrying(retry=retry_if_exception_type(TransientError), wait=self._wait,
-                                    stop=stop_after_attempt(self.max_attempts), sleep=self._sleep, reraise=True):
+                                    stop=stop_after_attempt(min(self.max_attempts, max_sends or self.max_attempts)),
+                                    sleep=self._sleep, reraise=True):
                 with attempt:
                     resp = self._send(model, messages, kwargs)
             usage = resp.usage

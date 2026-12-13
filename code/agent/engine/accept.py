@@ -49,7 +49,7 @@ def gated_plan(ds, request, media=None, interpreter=None, dossier=None, index=No
                 fixed = correct(d, defaults, a["failures"])  # may raise QuotaExhausted
                 if fixed is None:
                     attempts.append({"attempt": f"correction_{i}", "passed": False,
-                                     "failures": ["model returned no valid JSON"], "model": model})
+                                     "failures": ["no usable correction (invalid or truncated reply, or per-case request budget spent)"], "model": model})
                     continue
                 plan = plan_case(ds, request, media, interpreter=lambda _d, _i, f=fixed: f, dossier=d)
                 a = _attempt(f"correction_{i}", plan, d, index, model=model)

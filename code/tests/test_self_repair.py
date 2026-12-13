@@ -124,3 +124,32 @@ def test_llm_mode_has_no_rule_fallback_when_no_model_answers(ds, case01, tmp_pat
     plan, audit = gated_plan(ds, r, interpreter=li, dossier=d, index=idx, rules_fallback=False)
     assert audit["accepted"] == "quarantined"
     assert "no model answered" in audit["attempts"][0]["failures"][0]
+
+
+def test_truncated_answer_moves_to_next_model_without_repair_turn(ds, case01, tmp_path):
+    r, d, idx = case01
+    cut = {"__finish__": "length", "__content__": '{"placements": [{"ad_id": "ad_1'}
+    li, mock = _interp(ds, tmp_path, [cut, GOOD])
+    plan, audit = gated_plan(ds, r, interpreter=li, dossier=d, index=idx, rules_fallback=False)
+    assert audit["accepted"] == "model"
+    assert [c["model"] for c in mock.chat_calls] == DEFAULT_MODELS[:2]  # second model, not a repair turn
+    assert li.calls[0]["error"] == "truncated at max_tokens"
+
+
+def test_per_case_budget_covers_models_retries_and_corrections(ds, case01, tmp_path):
+    r, d, idx = case01
+    # model 1: 503 then BAD (2 sends); one correction left (1 send); then the budget is spent
+    li, mock = _interp(ds, tmp_path, [(503, "busy", {}), BAD, BAD, GOOD, GOOD])
+    plan, audit = gated_plan(ds, r, interpreter=li, dossier=d, index=idx, rules_fallback=False)
+    assert len(mock.chat_calls) == 3
+    assert audit["accepted"] == "quarantined"
+    assert [a["attempt"] for a in audit["attempts"]] == ["model", "correction_1", "correction_2"]
+
+
+def test_hard_deadline_on_a_hung_call(ds, tmp_path, monkeypatch):
+    from agent.llm.gateway import DeadlineExceeded
+    monkeypatch.setenv("OPENROUTER_TIMEOUT_S", "0.3")
+    li, mock = _interp(ds, tmp_path, [{"__sleep__": 2}])
+    with pytest.raises(DeadlineExceeded):
+        li.gateway.chat(DEFAULT_MODELS[0], [{"role": "user", "content": "x"}])
+    assert li.gateway.sends == 1  # not retried

@@ -60,11 +60,12 @@ def test_model_can_exclude_and_adds_prose(ds, tmp_path):
 
 
 def test_invalid_output_repaired_then_fallback(ds, tmp_path):
-    # model 1: invalid x3 -> model 2: strict refused (400) then json_object refused -> model 3: invalid x3 -> rules
+    # model 1: invalid x3 (two repair turns) -> the per-case budget of 3 requests is spent -> no model answer
     li, mock = _interp(ds, tmp_path, ["a", "b", "c", (400, "response_format not supported", {}), (400, "bad", {}),
                                       "x", "y", "z"])
     plan = plan_case(ds, _req(ds, "case_01"), interpreter=li)
-    assert li.last_model is None and len(mock.chat_calls) == 8
+    assert li.last_model is None and len(mock.chat_calls) == 3
+    assert li.calls[-1]["error"] == "per-case request budget spent"
     assert plan["unallocated_budget_usd"] == 15
 
 

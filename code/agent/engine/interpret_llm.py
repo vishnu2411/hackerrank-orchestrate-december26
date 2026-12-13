@@ -17,12 +17,14 @@ import re
 from pydantic import ValidationError
 
 from ..data import DataStore
-from ..llm.gateway import OpenRouterGateway, QuotaExhausted, RequestRejected
+from ..llm.gateway import DeadlineExceeded, OpenRouterGateway, QuotaExhausted, RequestRejected
 from .contract import response_format
 from .schema import Interpretation
 
-PROMPT_VERSION = "interp-v2-strict"
-DEFAULT_MODELS = ["meta/muse-ember-1.1:free", "google/gemma-4-26b-a4b-it:free", "nvidia/nemotron-3.5-super-vl:free"]
+PROMPT_VERSION = "interp-v3-delta"
+# gemma-4 is left out: no free endpoint serves strict json_schema for it (404, then 429s).
+DEFAULT_MODELS = ["meta/muse-ember-1.1:free", "nvidia/nemotron-3.5-super-vl:free"]
+MAX_REQUESTS_PER_CASE = 3  # first answer (any model) + correction turns, retries included
 EXAMPLE_CASES = ["case_01", "case_35", "case_636"]
 HARD_GATES = ("ineligible", "no delivery history", "primary outcome not confirmed", "zero qualifying",
               "guardrail not met", "zero cap")
@@ -53,6 +55,11 @@ Rules:
 - guardrail_tolerance_for: delivery_ids whose maximum tolerable defects / minimum successes the
   question asks for.
 - rationale: 2-4 short sentences on why, in plain language, consistent with the dossier.
+Keep the answer short (well under 1,500 tokens):
+- placements: list ONLY the placements whose default ruling you change; omit the rest (they keep
+  their defaults). Use an empty list when every default ruling stands.
+- analyzed_comparisons: only comparisons whose default you change. Reasons under 20 words.
+- No markdown, no commentary, no reasoning text: output the JSON object only.
 Return one JSON object matching this JSON Schema and nothing else:
 """
 
@@ -154,6 +161,8 @@ class LLMInterpreter:
         self.examples = examples(ds)
         self.last_model: str | None = None
         self.calls: list[dict] = []
+        self.max_requests = int(os.getenv("AGENT_MAX_REQUESTS_PER_CASE", str(MAX_REQUESTS_PER_CASE)))
+        self._budget = self.max_requests
         self._thread: dict | None = None  # last successful conversation, for correction turns
 
     @property
@@ -167,19 +176,28 @@ class LLMInterpreter:
                                                                         separators=(",", ":")))
         messages = [{"role": "system", "content": SYSTEM + schema}, {"role": "user", "content": user}]
         strict = response_format(Interpretation, "case_interpretation")
+        self._budget = self.max_requests  # shared by every model, retry and correction for this case
+        self._thread = None
         for model in self.models:
             mode = "json_schema"  # strict structured output first; json_object if the model refuses it
             msgs = messages
             for attempt in range(3):
-                kwargs = dict(temperature=0, max_tokens=int(os.getenv("AGENT_MAX_OUTPUT_TOKENS", "4000")))
+                if self._budget <= 0:
+                    self.calls.append({"model": model, "ok": False, "mode": mode, "error": "per-case request budget spent"})
+                    self.last_model = None
+                    return defaults
+                kwargs = dict(temperature=0, max_tokens=int(os.getenv("AGENT_MAX_OUTPUT_TOKENS", "8000")))
                 if mode == "json_schema":
                     kwargs.update(response_format=strict, extra_body={"provider": {"require_parameters": True}})
                 else:
                     kwargs.update(response_format={"type": "json_object"})
                 try:
-                    resp = self.gateway.chat(model, msgs, **kwargs)
+                    resp = self._chat(model, msgs, kwargs)
                 except QuotaExhausted:
                     raise
+                except DeadlineExceeded as e:
+                    self.calls.append({"model": model, "ok": False, "mode": mode, "error": str(e)[:200]})
+                    break  # next model
                 except RequestRejected as e:
                     if mode == "json_schema" and e.status in (400, 404, 422):
                         self.calls.append({"model": model, "ok": False, "mode": mode, "error": str(e)[:200]})
@@ -191,6 +209,11 @@ class LLMInterpreter:
                     self.calls.append({"model": model, "ok": False, "mode": mode, "error": str(e)[:200]})
                     break
                 text = resp.choices[0].message.content or "" if resp.choices else ""
+                if resp.choices and resp.choices[0].finish_reason == "length":
+                    # cut off at max_tokens: a repair turn would be cut off too, so try the next model
+                    self.calls.append({"model": model, "ok": False, "mode": mode, "error": "truncated at max_tokens",
+                                       "output_tokens": getattr(resp.usage, "completion_tokens", None)})
+                    break
                 try:
                     proposed = Interpretation.model_validate(_json(text))
                 except (ValueError, ValidationError) as e:
@@ -207,11 +230,22 @@ class LLMInterpreter:
         self._thread = None
         return defaults  # every model failed: fall back to the rule defaults
 
+    def _chat(self, model, msgs, kwargs):
+        """Send through the gateway, charging every request (retries too) to the case budget."""
+        before = self.gateway.sends
+        try:
+            return self.gateway.chat(model, msgs, max_sends=self._budget, **kwargs)
+        finally:
+            self._budget -= max(1, self.gateway.sends - before)
+
     def correct(self, d: dict, defaults: Interpretation, failures: list[str]) -> Interpretation | None:
         """One targeted correction turn on the same model and conversation: the exact broken
         assertions go back to the model. Exactly one API request; None if it gives no valid JSON."""
         t = self._thread
         if not t or t["case_id"] != d["request"]["case_id"]:
+            return None
+        if self._budget <= 0:
+            self.calls.append({"model": t["model"], "ok": False, "kind": "correction", "error": "per-case request budget spent"})
             return None
         note = ("The plan built from your JSON failed these deterministic checks against the dossier:\n"
                 + "\n".join(f"- {f}" for f in failures[:25])
@@ -219,14 +253,14 @@ class LLMInterpreter:
                   "funded, cite only IDs that appear in the dossier, keep verdicts consistent with the numbers). "
                   "Return the complete corrected JSON object and nothing else.")
         msgs = t["messages"] + [{"role": "user", "content": note}]
-        kwargs = dict(temperature=0, max_tokens=int(os.getenv("AGENT_MAX_OUTPUT_TOKENS", "4000")))
+        kwargs = dict(temperature=0, max_tokens=int(os.getenv("AGENT_MAX_OUTPUT_TOKENS", "8000")))
         if t["mode"] == "json_schema":
             kwargs.update(response_format=response_format(Interpretation, "case_interpretation"),
                           extra_body={"provider": {"require_parameters": True}})
         else:
             kwargs.update(response_format={"type": "json_object"})
         try:
-            resp = self.gateway.chat(t["model"], msgs, **kwargs)
+            resp = self._chat(t["model"], msgs, kwargs)
         except QuotaExhausted:
             raise
         except Exception as e:
@@ -234,6 +268,9 @@ class LLMInterpreter:
                                "error": str(e)[:200]})
             return None
         text = resp.choices[0].message.content or "" if resp.choices else ""
+        if resp.choices and resp.choices[0].finish_reason == "length":
+            self.calls.append({"model": t["model"], "ok": False, "kind": "correction", "error": "truncated at max_tokens"})
+            return None
         t["messages"] = msgs + [{"role": "assistant", "content": text[:12000]}]
         try:
             proposed = Interpretation.model_validate(_json(text))
