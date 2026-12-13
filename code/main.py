@@ -4,6 +4,11 @@
     python code/main.py --no-llm        # rules only (no API calls)
     python code/main.py --resume        # keep rows already in output.csv, do the rest
     python code/main.py --cases case_36 case_37 --out /tmp/x.csv
+    python code/main.py --split dev --out code/eval/runs/dev.csv   # labelled sample cases
+
+With the model on, there is no rule-based fallback: a case whose model plan
+still fails after the corrections (or that no model answered) goes to the
+review queue, and an exhausted daily quota stops the run (finish with --resume).
 
 Per case: cache hit (re-gated) or gated_plan() -> model plan, up to two targeted
 correction turns with the exact broken assertions, rules fallback, quarantine.
@@ -61,14 +66,18 @@ def main(argv=None) -> int:
     ap.add_argument("--audit", default=str(CODE / ".cache" / "audit_trace.jsonl"))
     ap.add_argument("--resume", action="store_true", help="keep rows already in --out and skip those cases")
     ap.add_argument("--max-corrections", type=int, default=MAX_CORRECTIONS)
-    ap.add_argument("--no-rules-fallback", action="store_true",
-                    help="quarantine a case whose model plan still fails after the corrections "
-                         "instead of writing the rules-only plan")
+    ap.add_argument("--split", choices=["dev", "holdout"], help="run labelled sample cases instead of the scored set")
     a = ap.parse_args(argv)
 
     ds = DataStore()
     media = MediaLookup(ds)
-    reqs = [r for r in ds.requests if not a.cases or r["case_id"] in a.cases]
+    if a.split:
+        from eval.splits import load_split
+        ids = set(load_split(a.split))  # holdout needs HOLDOUT_UNLOCK=1
+        pool = [r for r in ds.sample_requests if r["case_id"] in ids]
+    else:
+        pool = ds.requests
+    reqs = [r for r in pool if not a.cases or r["case_id"] in a.cases]
     out, audit_path = Path(a.out), Path(a.audit)
     done = set()
     if a.resume and out.exists() and out.stat().st_size:
@@ -106,11 +115,12 @@ def main(argv=None) -> int:
             calls_before = len(interp.calls) if interp else 0
             try:
                 plan, audit = gated_plan(ds, r, media, interpreter=use, dossier=d, index=index,
-                                         max_corrections=a.max_corrections, rules_fallback=not a.no_rules_fallback)
+                                         max_corrections=a.max_corrections, rules_fallback=use is None)
             except QuotaExhausted as e:
-                print(f"[quota] {e}; remaining cases use rules only and are not cached as model plans", file=sys.stderr)
-                quota_hit, use = True, None
-                plan, audit = gated_plan(ds, r, media, interpreter=None, dossier=d, index=index)
+                print(f"[quota] {e}; stopping. {len(reqs) - i + 1} case(s) left: rerun with --resume when quota resets",
+                      file=sys.stderr)
+                quota_hit = True
+                break
             used_model = bool(use) and interp.last_model is not None
             if use and not used_model:
                 stats["fallback_rules"] += 1
@@ -124,7 +134,7 @@ def main(argv=None) -> int:
                     print(f"[gate] {cid} {att['attempt']} rejected: {att['failures'][:3]}", file=sys.stderr)
             if audit["accepted"] == "quarantined":
                 cache.quarantine(fp, cid, run_id, audit, {k: v for k, v in (plan or {}).items() if k != "_trace"})
-            elif not quota_hit and (not interp or used_model):
+            elif not interp or used_model:
                 # only cache what the configured pipeline produced, and only once it verified
                 plan.pop("_trace", None)
                 cache.put(fp, cid, version, model, plan, verified=True)
@@ -137,12 +147,12 @@ def main(argv=None) -> int:
             cache.resolve(cid)
         if i % 50 == 0:
             print(f"{i}/{len(reqs)} {stats}", file=sys.stderr)
-    written = len(reqs) - stats["quarantined"]
+    written = len(pd.read_csv(out, usecols=["case_id"])) if out.exists() and out.stat().st_size else 0
     print(f"wrote {written}/{len(reqs)} rows to {out} {stats}", file=sys.stderr)
     if stats["quarantined"]:
         print(f"{stats['quarantined']} case(s) in review_queue: "
               f"{[q['case_id'] for q in cache.review_queue()]}", file=sys.stderr)
-    return 0
+    return 2 if quota_hit else 0
 
 
 if __name__ == "__main__":

@@ -1,0 +1,26 @@
+{
+  "cases": 9,
+  "rows_present": 9,
+  "schema_valid": 1.0,
+  "verified": 1.0,
+  "exact_allocation": 1.0,
+  "mean_dollar_l1": 0.0,
+  "unallocated_accuracy": 1.0,
+  "metric_accuracy": 1.0,
+  "metrics_scored": 54,
+  "trap_suite": 1.0,
+  "trap_tests": "42/42",
+  "phase5_gate": {
+    "schema_valid": true,
+    "verified": true,
+    "exact_allocation": true,
+    "metric_accuracy": true,
+    "trap_suite": true
+  },
+  "phase5_ready": true,
+  "split": "dev",
+  "mode": "rules",
+  "run": "/home/user/hackerrank-orchestrate-december26/code/eval/runs/dev_rules.csv",
+  "at": "2026-12-13T08:33:50+00:00",
+  "quota_stopped": false
+}

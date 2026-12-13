@@ -11,3 +11,4 @@ agent-trace.zip
 __pycache__/
 *.pyc
 .venv/
+code/eval/runs/

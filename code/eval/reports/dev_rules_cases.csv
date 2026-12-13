@@ -1,0 +1,10 @@
+case_id,present,schema_valid,verified,exact_allocation,unallocated_ok,verify_failures,dollar_l1
+case_01,True,True,True,True,True,,0.0
+case_02,True,True,True,True,True,,0.0
+case_03,True,True,True,True,True,,0.0
+case_11,True,True,True,True,True,,0.0
+case_12,True,True,True,True,True,,0.0
+case_13,True,True,True,True,True,,0.0
+case_32,True,True,True,True,True,,0.0
+case_35,True,True,True,True,True,,0.0
+case_636,True,True,True,True,True,,0.0

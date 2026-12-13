@@ -116,3 +116,11 @@ def test_runner_writes_only_verified_rows_and_queues_the_rest(ds, tmp_path, monk
     runner.main(["--no-llm", "--cases", *cases, "--out", str(out), "--audit", str(trace), "--resume"])
     assert list(pd.read_csv(out, dtype=str).case_id) == ["case_36", "case_59"]
     assert DecisionCache(tmp_path / "d.sqlite").review_queue() == []
+
+
+def test_llm_mode_has_no_rule_fallback_when_no_model_answers(ds, case01, tmp_path):
+    r, d, idx = case01
+    li, _ = _interp(ds, tmp_path, [(500, "down", {})] * 30)  # every model and retry fails
+    plan, audit = gated_plan(ds, r, interpreter=li, dossier=d, index=idx, rules_fallback=False)
+    assert audit["accepted"] == "quarantined"
+    assert "no model answered" in audit["attempts"][0]["failures"][0]

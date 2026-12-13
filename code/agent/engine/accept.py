@@ -6,6 +6,7 @@
 2. on failure: up to ``max_corrections`` targeted correction turns; each sends the
    exact list of broken assertions back to the same model (one API request each)
 3. rules-only plan (no API call)            -- skipped when ``rules_fallback=False``
+   (the LLM pipeline runs with rules_fallback=False: no rule-based fallback at all)
 4. rules plan with failing placements held back and unknown citations dropped
 5. nothing passed: ``audit["accepted"] == "quarantined"`` and ``plan`` is the last
    rejected plan, for the review queue only; it must never reach output.csv
@@ -35,6 +36,8 @@ def gated_plan(ds, request, media=None, interpreter=None, dossier=None, index=No
         plan = plan_case(ds, request, media, interpreter=interpreter, dossier=d)
         model = getattr(interpreter, "last_model", "callable")
         a = _attempt("model", plan, d, index, model=model)
+        if not model:  # every model failed to answer: the plan is only the rule defaults
+            a = {**a, "passed": False, "failures": ["no model answered (all models failed)"] + a["failures"]}
         attempts.append(a)
         last = plan
         if a["passed"]:
