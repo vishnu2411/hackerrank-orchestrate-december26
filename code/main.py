@@ -40,7 +40,7 @@ from agent.engine.verify import COLUMNS, verify_plan  # noqa: E402
 from agent.llm.gateway import QuotaExhausted  # noqa: E402
 from agent.media.lookup import MediaLookup  # noqa: E402
 
-RULES_VERSION = f"rules-v2+{GATE_VERSION}"
+RULES_VERSION = f"rules-v3+{GATE_VERSION}"
 
 
 def to_row(plan: dict) -> dict:
