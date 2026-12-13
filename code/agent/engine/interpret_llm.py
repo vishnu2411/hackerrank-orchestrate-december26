@@ -154,6 +154,7 @@ class LLMInterpreter:
         self.examples = examples(ds)
         self.last_model: str | None = None
         self.calls: list[dict] = []
+        self._thread: dict | None = None  # last successful conversation, for correction turns
 
     @property
     def model_id(self) -> str:
@@ -199,6 +200,46 @@ class LLMInterpreter:
                     continue
                 self.calls.append({"model": model, "ok": True, "mode": mode})
                 self.last_model = model
+                self._thread = {"case_id": d["request"]["case_id"], "model": model, "mode": mode,
+                                "messages": msgs + [{"role": "assistant", "content": text[:12000]}]}
                 return merge(d, defaults, proposed)
         self.last_model = None
+        self._thread = None
         return defaults  # every model failed: fall back to the rule defaults
+
+    def correct(self, d: dict, defaults: Interpretation, failures: list[str]) -> Interpretation | None:
+        """One targeted correction turn on the same model and conversation: the exact broken
+        assertions go back to the model. Exactly one API request; None if it gives no valid JSON."""
+        t = self._thread
+        if not t or t["case_id"] != d["request"]["case_id"]:
+            return None
+        note = ("The plan built from your JSON failed these deterministic checks against the dossier:\n"
+                + "\n".join(f"- {f}" for f in failures[:25])
+                + "\nFix only what these assertions require (for example: exclude a placement that cannot be "
+                  "funded, cite only IDs that appear in the dossier, keep verdicts consistent with the numbers). "
+                  "Return the complete corrected JSON object and nothing else.")
+        msgs = t["messages"] + [{"role": "user", "content": note}]
+        kwargs = dict(temperature=0, max_tokens=int(os.getenv("AGENT_MAX_OUTPUT_TOKENS", "4000")))
+        if t["mode"] == "json_schema":
+            kwargs.update(response_format=response_format(Interpretation, "case_interpretation"),
+                          extra_body={"provider": {"require_parameters": True}})
+        else:
+            kwargs.update(response_format={"type": "json_object"})
+        try:
+            resp = self.gateway.chat(t["model"], msgs, **kwargs)
+        except QuotaExhausted:
+            raise
+        except Exception as e:
+            self.calls.append({"model": t["model"], "ok": False, "mode": t["mode"], "kind": "correction",
+                               "error": str(e)[:200]})
+            return None
+        text = resp.choices[0].message.content or "" if resp.choices else ""
+        t["messages"] = msgs + [{"role": "assistant", "content": text[:12000]}]
+        try:
+            proposed = Interpretation.model_validate(_json(text))
+        except (ValueError, ValidationError) as e:
+            self.calls.append({"model": t["model"], "ok": False, "mode": t["mode"], "kind": "correction",
+                               "error": f"invalid: {str(e)[:200]}"})
+            return None
+        self.calls.append({"model": t["model"], "ok": True, "mode": t["mode"], "kind": "correction"})
+        return merge(d, defaults, proposed)

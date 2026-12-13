@@ -2,18 +2,25 @@
 
     python code/main.py                 # all 500 requests, model interpretation on
     python code/main.py --no-llm        # rules only (no API calls)
+    python code/main.py --resume        # keep rows already in output.csv, do the rest
     python code/main.py --cases case_36 case_37 --out /tmp/x.csv
 
-Plans are cached by (dossier fingerprint, prompt version, model chain); a
-verified cached plan costs no API call. Rows are written in request order.
+Per case: cache hit (re-gated) or gated_plan() -> model plan, up to two targeted
+correction turns with the exact broken assertions, rules fallback, quarantine.
+Only verified rows are cached and appended (pandas, one row at a time) to the
+output CSV; every case gets a JSON-lines audit record; cases nothing could
+verify go to the review_queue table in code/.cache/decisions.sqlite instead.
 """
 from __future__ import annotations
 
 import argparse
-import csv
 import json
 import sys
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
+
+import pandas as pd
 
 CODE = Path(__file__).resolve().parent
 sys.path.insert(0, str(CODE))
@@ -21,13 +28,24 @@ sys.path.insert(0, str(CODE))
 from agent.cache import DecisionCache, fingerprint  # noqa: E402
 from agent.data import DataStore  # noqa: E402
 from agent.dossier import build_dossier  # noqa: E402
-from agent.engine.accept import gated_plan  # noqa: E402
+from agent.engine.accept import MAX_CORRECTIONS, gated_plan  # noqa: E402
 from agent.engine.gate import GATE_VERSION, IdIndex  # noqa: E402
 from agent.engine.verify import COLUMNS, verify_plan  # noqa: E402
 from agent.llm.gateway import QuotaExhausted  # noqa: E402
 from agent.media.lookup import MediaLookup  # noqa: E402
 
 RULES_VERSION = f"rules-v1+{GATE_VERSION}"
+
+
+def to_row(plan: dict) -> dict:
+    return {c: json.dumps(plan[c], ensure_ascii=False) if c.endswith("_json") else plan[c] for c in COLUMNS}
+
+
+def append_row(path: Path, plan: dict) -> None:
+    """Append one verified row; the header is written with the first row."""
+    new = not path.exists() or path.stat().st_size == 0
+    pd.DataFrame([to_row(plan)], columns=COLUMNS).to_csv(path, mode="a", header=new, index=False,
+                                                         encoding="utf-8", lineterminator="\n")
 
 
 def main(argv=None) -> int:
@@ -40,12 +58,25 @@ def main(argv=None) -> int:
     ap.add_argument("--no-llm", action="store_true")
     ap.add_argument("--cases", nargs="*")
     ap.add_argument("--out", default=str(CODE.parent / "output.csv"))
-    ap.add_argument("--audit", default=str(CODE / ".cache" / "gate_audit.jsonl"))
+    ap.add_argument("--audit", default=str(CODE / ".cache" / "audit_trace.jsonl"))
+    ap.add_argument("--resume", action="store_true", help="keep rows already in --out and skip those cases")
+    ap.add_argument("--max-corrections", type=int, default=MAX_CORRECTIONS)
+    ap.add_argument("--no-rules-fallback", action="store_true",
+                    help="quarantine a case whose model plan still fails after the corrections "
+                         "instead of writing the rules-only plan")
     a = ap.parse_args(argv)
 
     ds = DataStore()
     media = MediaLookup(ds)
     reqs = [r for r in ds.requests if not a.cases or r["case_id"] in a.cases]
+    out, audit_path = Path(a.out), Path(a.audit)
+    done = set()
+    if a.resume and out.exists() and out.stat().st_size:
+        done = set(pd.read_csv(out, usecols=["case_id"], dtype=str).case_id)
+    elif out.exists():
+        out.unlink()  # a fresh run starts a fresh file; rows are appended as they verify
+    audit_path.parent.mkdir(parents=True, exist_ok=True)
+
     interp = None
     if not a.no_llm:
         from agent.engine.interpret_llm import PROMPT_VERSION, LLMInterpreter
@@ -55,54 +86,62 @@ def main(argv=None) -> int:
         version, model = RULES_VERSION, "none"
     cache = DecisionCache()
     index = IdIndex(ds)
-    rows, audits = [], []
-    stats = {"cached": 0, "model": 0, "rules": 0, "rules_repaired": 0, "unverified": 0, "fallback_rules": 0}
+    run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:6]
+    stats = {k: 0 for k in ("resumed", "cached", "model", "model_corrected", "rules", "rules_repaired",
+                            "quarantined", "model_rejected", "fallback_rules", "corrections")}
     quota_hit = False
     for i, r in enumerate(reqs, 1):
+        cid = r["case_id"]
+        if cid in done:
+            stats["resumed"] += 1
+            continue
         d = build_dossier(ds, r, media)
         fp = fingerprint(d, version, model)
         plan = cache.get(fp)
         if plan is not None and not verify_plan(plan, d, index):  # cached plans are re-gated too
             stats["cached"] += 1
-            audits.append({"case_id": r["case_id"], "accepted": "cached", "attempts": []})
-            rows.append(plan)
-            continue
-        use = interp if (interp and not quota_hit) else None
-        try:
-            plan, audit = gated_plan(ds, r, media, interpreter=use, dossier=d, index=index)
-        except QuotaExhausted as e:
-            print(f"[quota] {e}; remaining cases use rules only and are not cached as model plans", file=sys.stderr)
-            quota_hit, use = True, None
-            plan, audit = gated_plan(ds, r, media, interpreter=None, dossier=d, index=index)
-        used_model = bool(use) and interp.last_model is not None
-        if use and not used_model:
-            stats["fallback_rules"] += 1
-        stats[audit["accepted"]] += 1
-        if audit["accepted"] != "model" and use:
+            audit = {"case_id": cid, "accepted": "cached", "attempts": []}
+        else:
+            use = interp if (interp and not quota_hit) else None
+            calls_before = len(interp.calls) if interp else 0
+            try:
+                plan, audit = gated_plan(ds, r, media, interpreter=use, dossier=d, index=index,
+                                         max_corrections=a.max_corrections, rules_fallback=not a.no_rules_fallback)
+            except QuotaExhausted as e:
+                print(f"[quota] {e}; remaining cases use rules only and are not cached as model plans", file=sys.stderr)
+                quota_hit, use = True, None
+                plan, audit = gated_plan(ds, r, media, interpreter=None, dossier=d, index=index)
+            used_model = bool(use) and interp.last_model is not None
+            if use and not used_model:
+                stats["fallback_rules"] += 1
+            if interp:
+                audit["llm_calls"] = interp.calls[calls_before:]
+            stats[audit["accepted"]] += 1
+            stats["model_rejected"] += bool(audit.get("model_rejected"))
+            stats["corrections"] += audit.get("corrections_used", 0)
             for att in audit["attempts"]:
-                if not att["passed"]:
-                    print(f"[gate] {r['case_id']} {att['attempt']} rejected: {att['failures'][:3]}", file=sys.stderr)
-        elif audit["accepted"] == "unverified" or audit["accepted"] == "rules_repaired":
-            print(f"[gate] {r['case_id']} {audit['accepted']}: {audit['attempts'][0]['failures'][:3]}", file=sys.stderr)
-        audits.append(audit)
-        plan.pop("_trace", None)
-        # only cache what the configured pipeline actually produced, and only if it passed the gate
-        if not quota_hit and (not interp or used_model):
-            cache.put(fp, r["case_id"], version, model, plan, verified=audit["accepted"] != "unverified")
-        rows.append(plan)
+                if not att["passed"] and (use or audit["accepted"] != "rules"):
+                    print(f"[gate] {cid} {att['attempt']} rejected: {att['failures'][:3]}", file=sys.stderr)
+            if audit["accepted"] == "quarantined":
+                cache.quarantine(fp, cid, run_id, audit, {k: v for k, v in (plan or {}).items() if k != "_trace"})
+            elif not quota_hit and (not interp or used_model):
+                # only cache what the configured pipeline produced, and only once it verified
+                plan.pop("_trace", None)
+                cache.put(fp, cid, version, model, plan, verified=True)
+        audit.update(run_id=run_id, fingerprint=fp, at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+        with open(audit_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(audit, ensure_ascii=False, default=str) + "\n")
+        if audit["accepted"] != "quarantined":
+            plan.pop("_trace", None)
+            append_row(out, plan)
+            cache.resolve(cid)
         if i % 50 == 0:
             print(f"{i}/{len(reqs)} {stats}", file=sys.stderr)
-    Path(a.audit).parent.mkdir(parents=True, exist_ok=True)
-    with open(a.audit, "w", encoding="utf-8") as f:
-        for x in audits:
-            f.write(json.dumps(x, ensure_ascii=False) + "\n")
-    with open(a.out, "w", newline="", encoding="utf-8") as f:
-        w = csv.writer(f)
-        w.writerow(COLUMNS)
-        for p in rows:
-            w.writerow([p["case_id"]] + [json.dumps(p[c], ensure_ascii=False) if c.endswith("_json") else p[c]
-                                         for c in COLUMNS[1:]])
-    print(f"wrote {len(rows)} rows to {a.out} {stats}", file=sys.stderr)
+    written = len(reqs) - stats["quarantined"]
+    print(f"wrote {written}/{len(reqs)} rows to {out} {stats}", file=sys.stderr)
+    if stats["quarantined"]:
+        print(f"{stats['quarantined']} case(s) in review_queue: "
+              f"{[q['case_id'] for q in cache.review_queue()]}", file=sys.stderr)
     return 0
 
 

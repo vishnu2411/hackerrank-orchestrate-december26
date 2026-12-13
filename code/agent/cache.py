@@ -35,6 +35,12 @@ class DecisionCache:
             model TEXT NOT NULL, decision_json TEXT NOT NULL, verified INTEGER NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL)""")
         self.conn.execute("CREATE INDEX IF NOT EXISTS decisions_case ON decisions(case_id)")
+        # Cases that no attempt could verify: kept for human review, never written to output.csv.
+        self.conn.execute("""CREATE TABLE IF NOT EXISTS review_queue (
+            case_id TEXT NOT NULL, fingerprint TEXT NOT NULL, run_id TEXT NOT NULL,
+            status TEXT NOT NULL, attempts INTEGER NOT NULL, failures_json TEXT NOT NULL,
+            audit_json TEXT NOT NULL, rejected_plan_json TEXT, created_at TEXT NOT NULL,
+            PRIMARY KEY (case_id, fingerprint))""")
         self.conn.commit()
 
     def get(self, fp: str) -> dict | None:
@@ -49,6 +55,27 @@ class DecisionCache:
             (fp, case_id, prompt_version, model, json.dumps(decision, ensure_ascii=False), int(verified),
              datetime.now(timezone.utc).isoformat(timespec="seconds")))
         self.conn.commit()
+
+    def quarantine(self, fp: str, case_id: str, run_id: str, audit: dict, rejected_plan: dict | None) -> None:
+        last = audit["attempts"][-1]["failures"] if audit["attempts"] else []
+        plan_json = json.dumps(rejected_plan, ensure_ascii=False, default=str) if rejected_plan is not None else None
+        self.conn.execute(
+            "INSERT OR REPLACE INTO review_queue VALUES (?, ?, ?, 'open', ?, ?, ?, ?, ?)",
+            (case_id, fp, run_id, len(audit["attempts"]), json.dumps(last, ensure_ascii=False),
+             json.dumps(audit, ensure_ascii=False), plan_json,
+             datetime.now(timezone.utc).isoformat(timespec="seconds")))
+        self.conn.commit()
+
+    def resolve(self, case_id: str) -> None:
+        """A later verified plan closes any open review entry for the case."""
+        self.conn.execute("UPDATE review_queue SET status = 'resolved' WHERE case_id = ? AND status = 'open'", (case_id,))
+        self.conn.commit()
+
+    def review_queue(self, status: str = "open") -> list[dict]:
+        cur = self.conn.execute("SELECT case_id, fingerprint, run_id, status, attempts, failures_json, created_at "
+                                "FROM review_queue WHERE status = ? ORDER BY case_id", (status,))
+        cols = [c[0] for c in cur.description]
+        return [dict(zip(cols, r)) for r in cur.fetchall()]
 
     def get_or_compute(self, dossier: dict, prompt_version: str, model: str, compute, verify) -> tuple[dict, bool]:
         """Return (decision, from_cache). ``compute(dossier)`` runs only on a miss;
