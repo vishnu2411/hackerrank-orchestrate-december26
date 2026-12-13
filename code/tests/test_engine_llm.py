@@ -149,3 +149,10 @@ def test_all_rule_plans_verify(ds):
         plan, audit = gated_plan(ds, r, dossier=d)
         assert verify_plan(plan, d) == [], r["case_id"]
         assert audit["accepted"] == "rules", r["case_id"]
+
+
+def test_guardrail_accepts_whole_float_counts():
+    assert headroom(23.0, 400.0, 6, "<=") == headroom(23, 400, 6, "<=")
+    assert tolerance(400.0, 6, "<=")["max_defects"] == 24
+    with pytest.raises(ValueError):
+        headroom(2.5, 400, 6, "<=")

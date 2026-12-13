@@ -9,10 +9,19 @@ def _frac(x) -> Fraction:
     return Fraction(str(x))
 
 
+def _int(x) -> int:
+    """Counts may arrive as floats from SQLite/pandas (23.0); they must be whole numbers."""
+    f = Fraction(str(x))
+    if f.denominator != 1:
+        raise ValueError(f"count {x!r} is not a whole number")
+    return int(f)
+
+
 def tolerance(denominator: int, limit_pct: float, operator: str) -> dict:
     """For ``<=`` (a ceiling on a defect rate): the most defects the reviewed
     cohort can hold. For ``>=`` (a floor on a success rate): the fewest
     successes it needs. Boundary rates are exact percentages at that count."""
+    denominator = _int(denominator)
     if denominator <= 0:
         return {"denominator": denominator, "status": "unavailable"}
     bound = _frac(limit_pct) * denominator / 100
@@ -34,6 +43,7 @@ def tolerance(denominator: int, limit_pct: float, operator: str) -> dict:
 
 def headroom(numerator: int, denominator: int, limit_pct: float, operator: str) -> dict:
     """How far an observed count is from the limit, in whole events and percentage points."""
+    numerator, denominator = _int(numerator), _int(denominator)
     t = tolerance(denominator, limit_pct, operator)
     if t.get("status") == "unavailable":
         return t
