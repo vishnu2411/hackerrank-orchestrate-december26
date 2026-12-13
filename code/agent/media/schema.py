@@ -47,7 +47,7 @@ class AudioCue(_Base):
 
 
 class TimelineSecond(_Base):
-    """One entry per second of video: what a viewer sees in [second, second+1)."""
+    """One entry per sampled frame: what a viewer sees at that second."""
     second: int = Field(ge=0)
     scene: str = Field(description="What is on screen during this second.")
     framing: Optional[str] = Field(None, description="Camera framing: close-up, medium, wide, overhead, screen recording...")
@@ -105,7 +105,7 @@ class MediaRecord(_Base):
     probe: ProbeInfo
     analysis: Optional[MediaAnalysis] = None
     model: Optional[str] = Field(None, description="OpenRouter model that produced the analysis.")
-    input_mode: Optional[str] = Field(None, description="native_video | frames | image")
+    input_mode: Optional[str] = Field(None, description="frames (video as timestamped JPEGs) | image")
     frames_sampled: int = 0
     transcript_source: Optional[Literal["model", "faster-whisper"]] = None
     calls: list[CallUsage] = Field(default_factory=list)

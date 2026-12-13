@@ -47,15 +47,46 @@ def probe(path: Path) -> ProbeInfo:
     return info
 
 
-def sample_frames(path: Path, fps: float = 1.0, max_frames: int = 60, width: int = 640) -> list[tuple[float, bytes]]:
-    """JPEG frames at ``fps``; returns (timestamp_s, jpeg_bytes). Frame i is at i/fps seconds."""
-    with tempfile.TemporaryDirectory() as tmp:
-        subprocess.run(
-            [_need("ffmpeg"), "-v", "error", "-i", str(path), "-vf", f"fps={fps},scale={width}:-2",
-             "-frames:v", str(max_frames), "-q:v", "4", str(Path(tmp) / "f_%05d.jpg")],
-            check=True)
-        files = sorted(Path(tmp).glob("f_*.jpg"))
-        return [(round(i / fps, 3), f.read_bytes()) for i, f in enumerate(files)]
+def frame_times(duration_s: float, interval_s: float = 1.0, max_frames: int = 60) -> list[float]:
+    """Timestamps to sample: every ``interval_s`` from 0, plus the closing frame.
+
+    If that exceeds ``max_frames`` the interval is widened to fit; the opening
+    (0 s) and closing frames are always kept.
+    """
+    if duration_s <= 0:
+        return [0.0]
+    last = max(0.0, round(duration_s - 0.1, 2))  # a frame that still decodes near the end
+    n = int(duration_s // interval_s) + 1
+    if n + 1 > max_frames:
+        interval_s = duration_s / max(1, max_frames - 2)
+    times = [round(i * interval_s, 2) for i in range(int(duration_s // interval_s) + 1) if i * interval_s < last]
+    if not times or last - times[-1] > 0.25:
+        times.append(last)
+    return times[:max_frames]
+
+
+def frame_at(path: Path, t: float, width: int = 640) -> bytes:
+    """One JPEG frame at ``t`` seconds (accurate seek)."""
+    out = subprocess.run(
+        [_need("ffmpeg"), "-v", "error", "-i", str(path), "-ss", f"{t:.3f}", "-frames:v", "1",
+         "-vf", f"scale='min({width},iw)':-2", "-q:v", "4", "-f", "image2", "-c:v", "mjpeg", "pipe:1"],
+        capture_output=True, check=True).stdout
+    if not out:
+        raise RuntimeError(f"no frame decoded at {t}s in {path.name}")
+    return out
+
+
+def sample_frames(path: Path, duration_s: float, interval_s: float = 1.0, max_frames: int = 60,
+                  width: int = 640) -> list[tuple[float, bytes]]:
+    """(timestamp_s, jpeg_bytes) for each sampled time."""
+    return [(t, frame_at(path, t, width)) for t in frame_times(duration_s, interval_s, max_frames)]
+
+
+def mmss(t: float) -> str:
+    whole = int(t)
+    frac = t - whole
+    base = f"{whole // 60:02d}:{whole % 60:02d}"
+    return base if frac < 0.05 else f"{base}.{int(round(frac * 10)) % 10}"
 
 
 def extract_audio_wav(path: Path, dest: Path) -> Path:

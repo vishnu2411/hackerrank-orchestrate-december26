@@ -13,7 +13,10 @@ good = {"summary": "s", "products": [{"name": "kit", "colors": ["white"], "item_
 script = []  # per call: ("raise", code) or ("text", str)
 seen = []
 def create(**kw):
-    seen.append((kw["model"], [c["type"] for c in kw["messages"][1]["content"]][:3]))
+    parts = kw["messages"][1]["content"]
+    assert all(c["type"] in ("text", "image_url") for c in parts), "non-image media part sent"
+    labels = [c["text"] for c in parts if c["type"] == "text" and c["text"].startswith("Frame at")]
+    seen.append((kw["model"], len(parts), labels[:2] + labels[-1:]))
     kind, val = script.pop(0)
     if kind == "raise": raise E(val)
     u = types.SimpleNamespace(prompt_tokens=100, completion_tokens=50)
@@ -37,6 +40,8 @@ I.build(only=[vid], index_path=idx)
 # image: muse 400 -> gemma ok
 script[:] = [("raise", 400), ("text", json.dumps(good))]
 I.build(only=[img], index_path=idx)
+# a model without image input is skipped without a call
+meta["nvidia/nemotron-3.5-super-vl:free"] = {"architecture": {"input_modalities": ["text"]}}
 # rerun: nothing should be called
 script[:] = []; n = len(seen); I.build(only=[vid, img], index_path=idx); assert len(seen) == n, "reprocessed!"
 recs = json.loads(idx.read_text())["records"]
@@ -45,3 +50,6 @@ for k, r in recs.items():
 print("timeline sorted:", [t["second"] for t in recs[vid]["analysis"]["timeline"]])
 print("calls seen:", seen)
 lk = MediaLookup(DataStore(), idx); print("lookup for_ad:", [r.path.split('/')[-1] for r in lk.for_ad(recs[vid]["ad_ids"][0])], lk.at(vid, 0.5, 1.5))
+rec = recs[vid]
+assert rec["input_mode"] == "frames" and rec["transcript_source"] == "faster-whisper" and rec["frames_sampled"] > 0
+print("ALL CHECKS PASSED")

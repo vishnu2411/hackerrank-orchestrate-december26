@@ -1,5 +1,9 @@
 """OpenRouter vision client with an ordered model fallback chain.
 
+Only image_url and text parts are ever sent. Videos are pre-cut into
+timestamped JPEG frames and their audio is transcribed locally, because the
+models did not analyse native video blocks.
+
 Each model's accepted inputs come from OpenRouter's /models metadata
 (architecture.input_modalities), cached locally. Overrides in
 MODEL_OVERRIDES apply on top (e.g. Gemma's 60-second video limit).
@@ -24,27 +28,20 @@ DEFAULT_CHAIN = [
     "nvidia/nemotron-3.5-super-vl:free",
 ]
 
-# Limits stated by the project owner; metadata does not carry them.
-MODEL_OVERRIDES: dict[str, dict] = {
-    "google/gemma-4-26b-a4b-it:free": {"max_video_s": 60, "video_fps": 1.0},
-}
+# Per-model overrides on top of /models metadata (none needed now that video
+# is always sent as image frames).
+MODEL_OVERRIDES: dict[str, dict] = {}
 
 
 @dataclass
 class ModelCaps:
     id: str
     inputs: set[str] = field(default_factory=lambda: {"text", "image"})
-    max_video_s: float | None = None
-    video_fps: float = 1.0
     known: bool = False  # False when /models did not list it
 
     @property
-    def video(self) -> bool:
-        return "video" in self.inputs
-
-    @property
-    def audio(self) -> bool:
-        return "audio" in self.inputs
+    def image(self) -> bool:
+        return "image" in self.inputs
 
 
 class AllModelsFailed(RuntimeError):

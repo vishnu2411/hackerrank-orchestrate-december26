@@ -31,8 +31,9 @@ SYSTEM_PROMPT = """You catalogue advertising creatives for a media-buying agency
 Describe only what is actually visible or audible. Copy all text verbatim,
 including prices, punctuation and capitalisation. Never guess at text you
 cannot read; leave it out. Do not identify real people; describe them.
-For video, times are seconds from the start of the file and `timeline`
-must have one entry per second of footage you were given.
+For video you receive still frames labelled "Frame at MM:SS" plus a
+timestamped transcript. Times in your JSON are seconds from the start of
+the file, and `timeline` has one entry per frame you were given.
 Reply with one JSON object that matches this JSON Schema and nothing else:
 """
 
@@ -74,14 +75,18 @@ class MessageBuilder:
     def __init__(self, abspath: Path, rel: str, kind: str, probe, brand: str, run_whisper: bool = True):
         self.abspath, self.rel, self.kind, self.probe, self.brand = abspath, rel, kind, probe, brand
         self.run_whisper = run_whisper  # False in dry runs: plan only
-        self._frames: dict[float, list] = {}
+        self._frames = None
         self._transcript = None
         self.max_frames = int(os.getenv("MEDIA_MAX_FRAMES", "60"))
+        self.interval_s = float(os.getenv("MEDIA_FRAME_INTERVAL_S", "1.0"))
+        self.frame_width = int(os.getenv("MEDIA_FRAME_WIDTH", "640"))
 
-    def frames(self, fps: float):
-        if fps not in self._frames:
-            self._frames[fps] = av.sample_frames(self.abspath, fps=fps, max_frames=self.max_frames)
-        return self._frames[fps]
+    def frames(self):
+        """Cut once per file and reused for every model in the chain."""
+        if self._frames is None:
+            self._frames = av.sample_frames(self.abspath, self.probe.duration_s or 0, self.interval_s,
+                                            self.max_frames, self.frame_width)
+        return self._frames
 
     def transcript(self):
         if self._transcript is None:
@@ -99,36 +104,29 @@ class MessageBuilder:
             content = [{"type": "text", "text": header + "\nCatalogue this image."},
                        {"type": "image_url", "image_url": {"url": av.data_url(mime, self.abspath.read_bytes())}}]
         else:
+            if not caps.image:
+                raise ValueError("model does not accept image input")
             dur = self.probe.duration_s or 0
-            header += f"\nDuration: {dur:.1f} s"
-            fits = caps.max_video_s is None or dur <= caps.max_video_s
-            if caps.video and fits:
-                plan["input_mode"] = "native_video"
-                content = [{"type": "text", "text": header},
-                           {"type": "video_url", "video_url": {"url": av.data_url("video/mp4", self.abspath.read_bytes())}}]
-            else:
-                plan["input_mode"] = "frames"
-                fps = caps.video_fps if dur * caps.video_fps <= self.max_frames else self.max_frames / max(dur, 1)
-                frames = self.frames(round(fps, 4))
-                plan["frames_sampled"] = len(frames)
-                content = [{"type": "text", "text": header + f"\nFrames sampled at {fps:.3g} per second; "
-                            "each frame is preceded by its timestamp."}]
-                for t, jpg in frames:
-                    content.append({"type": "text", "text": f"t={t:.1f}s"})
-                    content.append({"type": "image_url", "image_url": {"url": av.data_url("image/jpeg", jpg)}})
+            frames = self.frames()
+            plan.update(input_mode="frames", frames_sampled=len(frames))
+            text = (header + f"\nDuration: {dur:.1f} s ({av.mmss(dur)})\n"
+                    f"The video is given as {len(frames)} still frames, each labelled with its time "
+                    "from the start of the file. Treat them as one continuous video.")
             if self.probe.has_audio:
-                if caps.audio and plan["input_mode"] == "native_video":
-                    plan["transcript_source"] = "model"
-                    content[0]["text"] += "\nInclude spoken words, music and sound effects in audio_cues."
-                else:
-                    cues = self.transcript()
-                    plan["transcript_source"] = "faster-whisper"
-                    lines = "\n".join(f"[{c.start_s:.1f}-{c.end_s:.1f}s] {c.text}" for c in cues) or "(no speech detected)"
-                    content[0]["text"] += ("\nYou cannot hear this file. Local speech transcript with timestamps "
-                                           "(copy it into audio_cues as speech):\n" + lines)
+                cues = self.transcript()
+                plan["transcript_source"] = "faster-whisper"
+                lines = "\n".join(f"[{av.mmss(c.start_s)}-{av.mmss(c.end_s)}] {c.text}" for c in cues) \
+                    or "(no speech detected)"
+                text += ("\nAudio transcript made locally from the soundtrack, with timestamps "
+                         "(copy speech into audio_cues; times in seconds):\n" + lines)
             else:
-                content[0]["text"] += "\nThe file has no audio track; leave audio_cues empty."
-            content[0]["text"] += "\nCatalogue this video, including a per-second timeline."
+                text += "\nThe file has no audio track; leave audio_cues empty."
+            text += ("\nCatalogue this video. Give one timeline entry per frame, using the frame's "
+                     "whole second as `second`, and fill each entry's audio from the transcript.")
+            content = [{"type": "text", "text": text}]
+            for t, jpg in frames:
+                content.append({"type": "text", "text": f"Frame at {av.mmss(t)}"})
+                content.append({"type": "image_url", "image_url": {"url": av.data_url("image/jpeg", jpg)}})
         messages = [{"role": "system", "content": SYSTEM_PROMPT + schema},
                     {"role": "user", "content": content}]
         return messages, plan
@@ -162,13 +160,11 @@ def build(only: list[str] | None = None, force: bool = False, dry_run: bool = Fa
         builder = MessageBuilder(abspath, rel, kind, probe, brands[files[rel][0]], run_whisper=not dry_run)
         done += 1
         if dry_run:
-            from .client import ModelCaps, DEFAULT_CHAIN, MODEL_OVERRIDES
-            plans = []
-            for m in DEFAULT_CHAIN:
-                caps = ModelCaps(id=m, **MODEL_OVERRIDES.get(m, {}))
-                _, plan = builder(caps)  # frames-only assumption when metadata is unknown
-                plans.append(plan)
-            print(json.dumps({"path": rel, "kind": kind, "probe": probe.model_dump(), "plans": plans}))
+            from .client import ModelCaps
+            _, plan = builder(ModelCaps(id="dry-run"))
+            times = [t for t, _ in builder._frames] if builder._frames else []
+            print(json.dumps({"path": rel, "kind": kind, "probe": probe.model_dump(), "plan": plan,
+                              "frame_times": times}))
             continue
         try:
             analysis, model, calls, plan = client.analyze(builder)
