@@ -5,20 +5,9 @@ import re
 
 from .schema import AnalyzedComparison, Interpretation, PlacementRuling
 
-INVALID_LIMIT_FLAGS = {"provisional", "superseded", "future_window", "not_approved"}
+from ..limits import INVALID_LIMIT_FLAGS, select_limit  # noqa: F401  (shared with dossier and gate)
 STOP = set("the a an and or of to for in on with must show see be is are this that its it as by at from any "
            "before after only all both viewers artwork visible explicitly use used using placement slot".split())
-
-
-def select_limit(rows: list[dict], as_of: str) -> tuple[dict | None, str]:
-    """Latest usable limit row by as_of: not provisional/superseded/future/not-approved, effective by as_of."""
-    if not rows:
-        return None, "no ad limit"
-    ok = [r for r in rows if not set(r["flags"]) & INVALID_LIMIT_FLAGS and r["effective_on"] <= as_of]
-    if not ok:
-        return None, "only provisional, superseded or future limits"
-    ok.sort(key=lambda r: (r["reported_on"], r["effective_on"], r["limit_id"]))
-    return ok[-1], "latest signed/current limit"
 
 
 def _words(t: str) -> set[str]:

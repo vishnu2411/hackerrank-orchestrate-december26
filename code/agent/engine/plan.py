@@ -56,27 +56,39 @@ def pair_stats(d: dict, ad_id: str, scope_id: str) -> dict:
     return out
 
 
-def primary_value(objective: str, st: dict, req: dict):
+def unit_value(d: dict | None, ad_id: str, scope_id: str, req: dict) -> tuple[float, float, dict] | None:
+    """(contribution per outcome, incentive to subtract, source record) for net value, or None."""
+    c = next((x for x in (d or {}).get("contributions", []) if x["ad_id"] == ad_id and x["scope_id"] == scope_id), None)
+    if c is None:
+        if req.get("outcome_value_usd") is None:
+            return None
+        c = {"value_usd": req["outcome_value_usd"], "source_id": req["case_id"], "before_incentive": True}
+    inc = (req.get("incentive_cost_usd") or 0) if c.get("before_incentive", True) else 0
+    return c["value_usd"], inc, c
+
+
+def primary_value(objective: str, st: dict, req: dict, uv=None):
     n, spend = st["outcomes"], st["spend_usd"]
     if st["primary_status"] != "confirmed":
         return None, st["primary_status"]
     if objective == "max_confirmed_outcomes":
         return n, "confirmed"
     if objective == "net_value":
-        if req.get("outcome_value_usd") is None:
+        if uv is None:
             return None, "unavailable"
-        return net_value(n, req["outcome_value_usd"], spend, req.get("incentive_cost_usd") or 0)["net_value_usd"], "confirmed"
+        return net_value(n, uv[0], spend, uv[1])["net_value_usd"], "confirmed"
     if not n:
         return None, "unavailable"
     return _r2(Fraction(str(spend)) / n), "confirmed"
 
 
-def value_per_dollar(objective: str, st: dict, req: dict) -> float:
+def value_per_dollar(objective: str, st: dict, req: dict, uv=None) -> float:
     n, spend = st["outcomes"], st["spend_usd"]
     if not n or not spend:
         return 0.0
-    if objective == "net_value" and req.get("outcome_value_usd") is not None:
-        return float(net_value(n, req["outcome_value_usd"], spend, req.get("incentive_cost_usd") or 0)["_exact_per_dollar"])
+    if objective == "net_value":
+        # no resolvable contribution -> no value: never rank net value on raw outcomes
+        return float(net_value(n, uv[0], spend, uv[1])["_exact_per_dollar"]) if uv else 0.0
     return float(Fraction(n) / Fraction(str(spend)))
 
 
@@ -100,15 +112,17 @@ def plan_case(ds, request: dict, media=None, interpreter=None, dossier: dict | N
             continue
         lim = limits.get(r.binding_limit_id) if r.binding_limit_id else None
         scope_cap = scopes.get(r.scope_id, {}).get("max_spend_usd")
-        vpd = value_per_dollar(objective, st, req)
+        uv = unit_value(d, r.ad_id, r.scope_id, req) if objective == "net_value" else None
+        st["unit_value"] = uv
+        vpd = value_per_dollar(objective, st, req, uv)
         if lim is not None and "block_booking" in lim["flags"]:
             price = lim["max_spend_usd"]
             proj = math.floor(Fraction(str(price)) / Fraction(str(st["spend_usd"])) * st["outcomes"]) if st["spend_usd"] else 0
             val = proj
-            if objective == "net_value" and req.get("outcome_value_usd") is not None:
-                val = float(proj * (Fraction(str(req["outcome_value_usd"])) - Fraction(str(req.get("incentive_cost_usd") or 0)))
-                            - Fraction(str(price)))
+            if objective == "net_value":
+                val = float(proj * (Fraction(str(uv[0])) - Fraction(str(uv[1]))) - Fraction(str(price))) if uv else 0.0
             st["projected_outcomes"] = proj
+            st["projected_value"] = val
             cands.append(Candidate(r.ad_id, r.scope_id, block_price_usd=price, block_value=val))
             continue
         caps = [c for c in (scope_cap, lim.get("max_spend_usd") if lim else None) if c is not None]
@@ -126,9 +140,11 @@ def plan_case(ds, request: dict, media=None, interpreter=None, dossier: dict | N
         st = stats[(r.ad_id, r.scope_id)]
         if not st["deliveries"]:
             continue
-        val, status = primary_value(objective, st, req)
+        val, status = primary_value(objective, st, req, unit_value(d, r.ad_id, r.scope_id, req) if objective == "net_value" else None)
         if "projected_outcomes" in st:
-            val, status = st["projected_outcomes"], "projected"
+            # net value: projected booking contribution in USD; otherwise whole projected outcomes
+            val = st["projected_value"] if objective == "net_value" else st["projected_outcomes"]
+            status = "projected"
         dm.append({"ad_variant_id": r.ad_id, "scope": {"scope_id": r.scope_id},
                    "spend_usd": _num(st["spend_usd"]), "qualifying_outcomes": st["outcomes"],
                    "primary": {"name": objective, "value": _num(val), "unit": "count" if status == "projected" and objective != "net_value" else UNIT[objective], "status": status},
@@ -199,6 +215,13 @@ def plan_case(ds, request: dict, media=None, interpreter=None, dossier: dict | N
     # ---- evidence ------------------------------------------------------------------------
     refs = [{"source_id": req["case_id"], "detail": f"${_num(budget)} budget; {req['secondary_metric']} "
              f"{req['secondary_operator']} {_num(req['secondary_limit_pct'])}%; evidence cutoff {req['as_of']}"}]
+    q_terms = [c for c in d.get("contributions", []) if c.get("source") == "request_text"]
+    if q_terms:
+        seen_ad = {}
+        for c in q_terms:
+            seen_ad.setdefault(c["ad_id"], c)
+        refs[0]["detail"] += ("; signed contribution " + ", ".join(f"${_num(c['value_usd'])} for {a}" for a, c in seen_ad.items())
+                              + f" (effective {q_terms[0]['effective_on']})")
     funded = {(a["ad_id"], a["scope_id"]) for a in alloc["allocations"]}
     for r in interp.placements:
         st = stats[(r.ad_id, r.scope_id)]
@@ -208,8 +231,14 @@ def plan_case(ds, request: dict, media=None, interpreter=None, dossier: dict | N
             refs.append({"source_id": rid, "detail": f"{r.ad_id} in {r.scope_id}: qualifying outcome report"})
         for rid in st["secondary_report_ids"]:
             refs.append({"source_id": rid, "detail": f"{r.ad_id} in {r.scope_id}: {req['secondary_metric']}"})
+        uv = st.get("unit_value")
+        contrib_txt = (f"signed contribution ${_num(uv[0])} per qualifying outcome"
+                       + (f", less ${_num(uv[1])} incentive" if uv[1] else "")) if uv else None
         if r.binding_limit_id:
-            refs.append({"source_id": r.binding_limit_id, "detail": f"{r.ad_id} in {r.scope_id}: governing ad limit"})
+            refs.append({"source_id": r.binding_limit_id, "detail": f"{r.ad_id} in {r.scope_id}: governing ad limit"
+                         + (f"; {contrib_txt}" if uv and uv[2].get("source_id") == r.binding_limit_id else "")})
+        if uv and uv[2].get("source_id") not in (req["case_id"], r.binding_limit_id):
+            refs.append({"source_id": uv[2]["source_id"], "detail": f"{r.ad_id} in {r.scope_id}: {contrib_txt}"})
     for a in alloc["allocations"]:
         cap = scopes[a["scope_id"]].get("max_spend_usd")
         refs.append({"source_id": a["scope_id"], "detail": "Eligible placement" + (f"; scope cap ${_num(cap)}" if cap is not None else "")})

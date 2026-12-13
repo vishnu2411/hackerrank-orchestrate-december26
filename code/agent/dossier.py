@@ -18,6 +18,7 @@ import pandas as pd
 
 from .data import DataStore
 from .flags import AB_ASSIGNMENT, LIMIT_REASON, OUTCOME_DEFINITION, tag
+from .limits import finance_contribution, question_contributions, question_incentive, select_limit
 
 DOSSIER_VERSION = "1"
 
@@ -61,6 +62,9 @@ def normalize_request(req: dict) -> dict:
     out = dict(req)
     for k in ("budget_usd", "outcome_value_usd", "incentive_cost_usd", "secondary_limit_pct"):
         out[k] = _opt(req.get(k))
+    if out["incentive_cost_usd"] is None and question_incentive(req.get("question")) is not None:
+        out["incentive_cost_usd"] = question_incentive(req.get("question"))
+        out["incentive_source"] = "request_text"
     return out
 
 
@@ -197,8 +201,25 @@ def build_dossier(ds: DataStore, request: dict, media=None) -> dict[str, Any]:
             "pooling_unverified": multi and not f & {"pooling_ok", "leakage", "verification_open"},
             "flags": sorted(f)})
 
+    # --- contribution per qualifying outcome, per (ad, scope) ------------------------
+    # request column -> active signed finance limit -> request prose effective by as_of
+    q_vals = question_contributions(req.get("question"), as_of, req["case_id"])
+    lim_recs = _records(limits)
+    contributions = []
+    for ad_id, scope_id in sorted(set(zip(deliv.ad_id, deliv.scope_id)) | set(zip(limits.ad_id, limits.scope_id))):
+        if scope_id not in case_scope_ids:
+            continue
+        if req.get("outcome_value_usd") is not None:
+            c = {"value_usd": req["outcome_value_usd"], "source_id": req["case_id"], "source": "request_column",
+                 "before_incentive": True}
+        else:
+            lim, _ = select_limit([l for l in lim_recs if l["ad_id"] == ad_id and l["scope_id"] == scope_id], as_of)
+            c = finance_contribution(lim) or q_vals.get(ad_id)
+        if c:
+            contributions.append({"ad_id": ad_id, "scope_id": scope_id, **c})
+    contrib = {(c["ad_id"], c["scope_id"]): c for c in contributions}
+
     # --- per-delivery metrics ------------------------------------------------------
-    value = req.get("outcome_value_usd")
     incentive = req.get("incentive_cost_usd") or 0.0
     metrics = []
     for d in deliv.itertuples(index=False):
@@ -221,8 +242,10 @@ def build_dossier(ds: DataStore, request: dict, media=None) -> dict[str, Any]:
             m["cvr_pct"] = _r2(n / d.clicks * 100) if d.clicks else None
             m["cost_per_outcome"] = _r2(d.spend_usd / n) if n else None
             m["cost_per_outcome_status"] = "confirmed" if n else "unavailable"
-            if value is not None:
-                net = n * (value - incentive) - d.spend_usd
+            c = contrib.get((d.ad_id, d.scope_id))
+            if c is not None:
+                value = c["value_usd"]
+                net = n * (value - (incentive if c["before_incentive"] else 0.0)) - d.spend_usd
                 m["net_value_usd"] = _r2(net)
                 m["net_per_dollar"] = _r2(net / d.spend_usd) if d.spend_usd else None
         else:
@@ -295,6 +318,7 @@ def build_dossier(ds: DataStore, request: dict, media=None) -> dict[str, Any]:
             retention_pct=(segments.playbacks_at_end / segments.playbacks_at_start.where(segments.playbacks_at_start > 0) * 100).round(2))),
         "metrics": metrics,
         "placements": placements,
+        "contributions": contributions,
     }
 
 

@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 from fractions import Fraction
 
 from .plan import pair_stats
-from .rules import select_limit
+from ..limits import select_limit
 
 GATE_VERSION = "gate-v1"
 CENT = Fraction(1, 100)

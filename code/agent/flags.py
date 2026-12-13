@@ -23,8 +23,8 @@ LIMIT_REASON = [
     ("superseded", r"superseded|supersedes it|earlier provisional booking quote"),
     ("future_window", r"next booking proposal|next allocation window|next-cycle|after the next inventory check|"
                       r"different slot requirements after this report"),
-    ("not_approved", r"not approved for the current booking"),
-    ("block_booking", r"indivisible|full block price|no partial (placement|blocks?)"),
+    ("not_approved", r"not approved for the current booking|next-cycle finance revision"),
+    ("block_booking", r"indivisible|full block price|no partial (placement|blocks?)|for this full \$[\d,.]+ booking"),
     ("day_zero_schedule", r"start date is day zero|compute the result date"),
     ("test_terms", r"per arm|each arm|setup|readout"),
     ("visual_clearance", r"\bartwork|must (show|see|be visible)|viewers (must|can) see|\bvisible\b|\blegible\b|"
